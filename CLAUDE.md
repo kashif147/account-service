@@ -43,7 +43,7 @@ npm start                # node bin/account-service.js
 Tests live in `src/tests/` and match `**/*.test.js`. Some files use Node's built-in runner
 (`import test from "node:test"`: `phase2bStream2.*`, `tenantContext.adoption`,
 `testPublishEventRemoved`, `ledgerTenancy`, and the P5 route matrix
-`portalObjectAuthz.p5.http.test.mjs` and the payer-binding matrix `payerBinding.p5.test.mjs`, the attempts listing `paymentAttempts.p5.test.mjs`, the Manual Payment Entry amount path `manualPaymentAmountPath.test.mjs` (throwaway mongod; its CRM-body cases are `todo` until the P0 monetary-unit fix) —
+`portalObjectAuthz.p5.http.test.mjs` and the payer-binding matrix `payerBinding.p5.test.mjs`, the attempts listing `paymentAttempts.p5.test.mjs`, the Manual Payment Entry amount path `manualPaymentAmountPath.test.mjs` (throwaway mongod; the `amountCents` contract of `POST /batch-details/add-profile`: stored, posted and balance values, refusal of the old `amount` field) —
 `.mjs` so jest's `*.test.js` match skips them) and must be run with
 `npm run test:node [-- <file>...]` (jest cannot load them); the rest are jest.
 That runner (`scripts/test-node-complete.mjs`) does **not** use `--test-force-exit`: force-exit made

@@ -647,6 +647,26 @@ export async function excludeBatchPaymentsToExceptions(req, res) {
   }
 }
 
+/** null when `body.amountCents` meets the contract, else `{ code, message }` for a 400. */
+export function checkAmountCents(body) {
+  if (Object.prototype.hasOwnProperty.call(body, "amount")) {
+    return {
+      code: "AMOUNT_UNIT_AMBIGUOUS",
+      message:
+        "The amount field is no longer accepted because its unit is ambiguous. Send amountCents: the amount in whole cents (EUR 15.15 = 1515).",
+    };
+  }
+  const cents = body.amountCents;
+  if (typeof cents !== "number" || !Number.isSafeInteger(cents) || cents <= 0) {
+    return {
+      code: "INVALID_AMOUNT_CENTS",
+      message:
+        "amountCents is required and must be a whole number of cents greater than zero (EUR 15.15 = 1515).",
+    };
+  }
+  return null;
+}
+
 export async function addPaymentToBatch(req, res) {
   try {
     if (req.user?.userType !== "CRM") {
@@ -657,8 +677,8 @@ export async function addPaymentToBatch(req, res) {
     }
 
     const { batchDetailId } = req.params;
-    const { membershipNumber, memberName, badgeReferenceNumber, amount } =
-      req.body || {};
+    const body = req.body || {};
+    const { membershipNumber, memberName, badgeReferenceNumber } = body;
     const tenantId = trustedTenantId(req);
     if (!tenantId) return rejectMissingTenant(res);
 
@@ -670,8 +690,15 @@ export async function addPaymentToBatch(req, res) {
       badgeReferenceNumber != null
         ? String(badgeReferenceNumber).trim()
         : "";
-    const amountNum =
-      amount != null && amount !== "" ? Number(amount) : null;
+    // Monetary-unit contract (P0 fix, 2026-12-28): the amount is `amountCents`, a JSON number that
+    // is a positive whole number of cents (EUR 15.15 -> 1515). The old `amount` field is refused,
+    // never converted: the CRM sent cents in it while this handler read euros, so guessing its unit
+    // posted 100 times the amount. A file import's euros are converted in the import itself.
+    const amountCheck = checkAmountCents(body);
+    if (amountCheck) {
+      return res.status(400).json({ success: false, ...amountCheck });
+    }
+    const amountInCents = body.amountCents;
 
     if (!membershipNumberTrimmed) {
       return res.status(400).json({
@@ -690,16 +717,6 @@ export async function addPaymentToBatch(req, res) {
         message: "badgeReferenceNumber is required",
       });
     }
-    if (amountNum == null || !Number.isFinite(amountNum)) {
-      return res.status(400).json({
-        success: false,
-        message:
-          "amount is required and must be a valid number (in Euro, same as in file)",
-      });
-    }
-
-    const amountInCents = Math.round(amountNum * 100);
-
     const batch = await BatchDetail.findOne({
       _id: batchDetailId,
       tenantId,
