@@ -91,6 +91,7 @@ const { connectDB } = await import("../config/db.js");
 const { default: BatchDetail } = await import("../models/batch.detail.model.js");
 const { default: IdempotencyRecord } = await import("../models/idempotencyRecord.model.js");
 const { default: GL } = await import("../models/glTransaction.model.js");
+const { ADD_PROFILE_KEY_RELEASE_MS } = await import("../controllers/batch.detail.controller.js");
 const { default: MaterializedBalance } = await import("../models/materializedBalance.model.js");
 const journal = await import("../controllers/journal.controller.js");
 const { ensureTenantChartOfAccounts } = await import("../services/coaProvisioning.service.js");
@@ -111,6 +112,8 @@ const bearer = (tenantId, permissions = ["accounts.journals:create"], id = "staf
   `Bearer ${jwt.sign({ id, sub: id, tenantId, userType: "CRM", roles: ["AM"], permissions }, SECRET, { expiresIn: "1h" })}`;
 const CRM_A = bearer(TA);
 const CRM_B = bearer(TB);
+const NO_CREATE_A = bearer(TA, ["accounts.journals:read"]);
+const PORTAL_A = `Bearer ${jwt.sign({ id: "m-1", sub: "m-1", tenantId: TA, userType: "PORTAL", roles: ["MEMBER"], permissions: ["accounts.journals:create"] }, SECRET, { expiresIn: "1h" })}`;
 
 async function post(batchId, body, auth = CRM_A) {
   const res = await fetch(`http://127.0.0.1:${appServer.address().port}/api/batch-details/add-profile/${batchId}`, {
@@ -121,7 +124,7 @@ async function post(batchId, body, auth = CRM_A) {
   const text = await res.text();
   let json = null;
   try { json = JSON.parse(text); } catch { json = null; }
-  return { status: res.status, code: json?.code ?? null, replayed: json?.replayed, text };
+  return { status: res.status, code: json?.code ?? null, replayed: json?.replayed, keyOutcome: json?.keyOutcome, text };
 }
 
 let seq = 0;
@@ -219,6 +222,123 @@ test("same key with different details: 409 IDEMPOTENCY_KEY_REUSED, nothing added
     [409, "IDEMPOTENCY_KEY_REUSED", 409, "IDEMPOTENCY_KEY_REUSED", 409, "IDEMPOTENCY_KEY_REUSED"]);
   assert.equal((await entries(b)).length, 1);
   assert.equal((await entries(other)).length, 0);
+});
+
+// ---- the 409 says what the key was first used for (P0 key retention, 2026-12-28): the CRM keeps an
+// uncertain key until a response establishes that key's own outcome.
+test("409 for a reused key says whether its earlier payment was added, and what it was", { skip }, async () => {
+  const b = await newBatch();
+  assert.equal((await post(b.id, body(b, 1200, key("outcome")))).status, 200);
+  const r = await post(b.id, body(b, 1300, key("outcome")));
+  assert.deepEqual([r.status, r.code, r.keyOutcome], [409, "IDEMPOTENCY_KEY_REUSED", { applied: true, released: false, batchDetailId: b.id, membershipNumber: MEMBER, amountCents: 1200 }], r.text);
+  assert.equal((await entries(b)).length, 1);
+});
+
+const rawPending = (b, k, amountCents, ageMs) => IdempotencyRecord.collection.insertOne({
+  tenantId: TA, scope: "batch.add-profile", key: k, status: "pending", createdBy: "staff-1",
+  fingerprint: { batchDetailId: b.id, membershipNumber: MEMBER, amountCents },
+  createdAt: new Date(Date.now() - ageMs), updatedAt: new Date(Date.now() - ageMs),
+});
+
+test("a key claimed moments ago whose payment is not added yet: other details get 409 applied:false, nothing added or rebound", { skip }, async () => {
+  const b = await newBatch();
+  await rawPending(b, key("young"), 1400, 5 * 1000);
+  const r = await post(b.id, body(b, 1500, key("young")));
+  assert.deepEqual([r.status, r.code, r.keyOutcome?.applied, r.keyOutcome?.amountCents], [409, "IDEMPOTENCY_KEY_REUSED", false, 1400], r.text);
+  assert.equal((await entries(b)).length, 0);
+  assert.equal((await IdempotencyRecord.findOne({ tenantId: TA, key: key("young") }).lean()).fingerprint.amountCents, 1400);
+});
+
+test("a stalled claim (never added, older than the release time) is released for good: 409 released, nothing added; the key never adds again", { skip }, async () => {
+  const b = await newBatch();
+  await rawPending(b, key("stale"), 1600, ADD_PROFILE_KEY_RELEASE_MS + 60 * 1000);
+  const r1 = await post(b.id, body(b, 1700, key("stale")));
+  assert.deepEqual([r1.status, r1.keyOutcome?.applied, r1.keyOutcome?.released], [409, false, true], r1.text);
+  // the original details (a late retry of the stalled request) and any other details: refused
+  const r2 = await post(b.id, body(b, 1600, key("stale")));
+  const r3 = await post(b.id, body(b, 1800, key("stale")));
+  assert.deepEqual([r2.status, r2.keyOutcome?.released, r3.status, r3.keyOutcome?.released], [409, true, 409, true], r2.text + r3.text);
+  assert.equal((await entries(b)).length, 0);
+  // a new key adds the payment
+  assert.equal((await post(b.id, body(b, 1700, key("stale-new")))).status, 200);
+  assert.equal((await entries(b)).length, 1);
+});
+
+test("the original request, only slow, adds its payment after the key was released: the payment is taken back out, both answers say not added", { skip }, async () => {
+  const b = await newBatch();
+  const k = key("slow");
+  const original = BatchDetail.updateOne.bind(BatchDetail);
+  let other = null;
+  BatchDetail.updateOne = async function (filter, update, ...rest) {
+    if (update?.$push?.batchPayments?.idempotencyKey === k && !other) {
+      // the original request stalls here, between its claim and its push, past the release time;
+      // meanwhile a submission with other details releases the key
+      await IdempotencyRecord.collection.updateOne({ tenantId: TA, key: k }, { $set: { updatedAt: new Date(Date.now() - ADD_PROFILE_KEY_RELEASE_MS - 1000) } });
+      other = await post(b.id, body(b, 2200, k));
+    }
+    return original(filter, update, ...rest);
+  };
+  let slow;
+  try {
+    slow = await post(b.id, body(b, 2100, k));
+  } finally {
+    BatchDetail.updateOne = original;
+  }
+  assert.deepEqual([other.status, other.keyOutcome?.released], [409, true], other.text);
+  assert.deepEqual([slow.status, slow.keyOutcome?.applied, slow.keyOutcome?.released], [409, false, true], slow.text);
+  assert.equal((await entries(b)).length, 0);
+  assert.equal((await IdempotencyRecord.findOne({ tenantId: TA, key: k }).lean()).status, "released");
+});
+
+test("several requests releasing one stalled key at once: one release, all answer not added, nothing added", { skip }, async () => {
+  const b = await newBatch();
+  await rawPending(b, key("race"), 2300, ADD_PROFILE_KEY_RELEASE_MS + 60 * 1000);
+  const rs = await Promise.all([2400, 2500, 2600, 2300, 2700].map((c) => post(b.id, body(b, c, key("race")))));
+  // 2300 is the original details: a retry that continues the claim may win the race and add it once;
+  // otherwise every answer is "released"
+  const added = rs.filter((r) => r.status === 200);
+  assert.ok(added.length <= 1, rs.map((r) => r.text).join("\n"));
+  assert.ok(rs.every((r) => r.status === 200 || (r.status === 409 && (r.keyOutcome?.released || r.keyOutcome?.applied))), rs.map((r) => r.text).join("\n"));
+  const e = await entries(b);
+  assert.equal(e.length, added.length);
+  if (added.length) assert.deepEqual(e.map((x) => x.fileRow.valueForPeriodSelected), [2300]);
+});
+
+test("a completed payment keeps its protection for good: release never applies; any reuse is 409 applied", { skip }, async () => {
+  const b = await newBatch();
+  assert.equal((await post(b.id, body(b, 2800, key("forever")))).status, 200);
+  await IdempotencyRecord.collection.updateOne({ tenantId: TA, key: key("forever") }, { $set: { updatedAt: new Date(Date.now() - 365 * 24 * 3600 * 1000) } });
+  const r1 = await post(b.id, body(b, 2900, key("forever")));
+  const r2 = await post(b.id, body(b, 2800, key("forever")));
+  assert.deepEqual([r1.status, r1.keyOutcome?.applied, r2.status, r2.replayed], [409, true, 200, true], r1.text + r2.text);
+  assert.equal((await IdempotencyRecord.findOne({ tenantId: TA, key: key("forever") }).lean()).status, "completed");
+  assert.equal((await entries(b)).length, 1);
+});
+
+test("earlier details are revealed only within the tenant, to callers allowed to add payments", { skip }, async () => {
+  const a = await newBatch(TA);
+  assert.equal((await post(a.id, body(a, 3000, key("reveal")))).status, 200);
+  // another tenant with the same key: its own, separate claim; nothing about tenant A is returned
+  const bb = await newBatch(TB);
+  const rb = await post(bb.id, body(bb, 3100, key("reveal")), CRM_B);
+  assert.deepEqual([rb.status, rb.keyOutcome], [200, undefined], rb.text);
+  const rb2 = await post(bb.id, body(bb, 3200, key("reveal")), CRM_B);
+  assert.deepEqual([rb2.status, rb2.keyOutcome?.amountCents, rb2.keyOutcome?.batchDetailId], [409, 3100, bb.id], rb2.text);
+  // without accounts.journals:create, or as a portal member: refused before any lookup
+  for (const auth of [NO_CREATE_A, PORTAL_A]) {
+    const r = await post(a.id, body(a, 3300, key("reveal")), auth);
+    assert.equal(r.status, 403, r.text);
+    assert.equal(r.keyOutcome, undefined);
+  }
+});
+
+test("an added payment's key is never released, however old: 409 applied:true", { skip }, async () => {
+  const b = await newBatch();
+  assert.equal((await post(b.id, body(b, 1800, key("old")))).status, 200);
+  await IdempotencyRecord.collection.updateOne({ tenantId: TA, key: key("old") }, { $set: { status: "pending", updatedAt: new Date(Date.now() - 24 * 3600 * 1000) } });
+  const r = await post(b.id, body(b, 1900, key("old")));
+  assert.deepEqual([r.status, r.keyOutcome?.applied, r.keyOutcome?.amountCents], [409, true, 1800], r.text);
+  assert.equal((await entries(b)).length, 1);
 });
 
 test("two separate payments with identical details (new key each): both are added", { skip }, async () => {
