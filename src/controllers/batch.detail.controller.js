@@ -1,6 +1,9 @@
+import crypto from "node:crypto";
 import { v4 as uuidv4 } from "uuid";
 import BatchDetail, {
   BATCH_DETAIL_TYPES,
+  ensureBatchIdempotencyIndex,
+  isBatchIdempotencyIndexReady,
 } from "../models/batch.detail.model.js";
 import User from "../models/user.model.js";
 import {
@@ -71,6 +74,40 @@ function enrichBatchWithDownloadUrl(batch, expiryMinutes = 60) {
   }
 }
 
+/**
+ * What a batch-creation request asks for, as one hash: the batch fields as resolved below and the
+ * uploaded file's content. The same idempotency key with any other value is refused (409).
+ */
+function batchCreateFingerprint(fields, fileBuffer) {
+  const fileSha256 = fileBuffer ? crypto.createHash("sha256").update(fileBuffer).digest("hex") : null;
+  return crypto
+    .createHash("sha256")
+    .update(JSON.stringify([
+      fields.type, fields.batchDate, fields.paymentDate, fields.referenceNumber, fields.workLocation,
+      fields.bank, fields.description, fields.comments, fileSha256,
+    ]))
+    .digest("hex");
+}
+
+/** A repeat of a key this tenant already used: the same batch (200, replayed) or 409. */
+async function respondToRepeatedBatchKey(res, existing, fingerprint, tenantId) {
+  if (existing.isDeleted || existing.idempotencyFingerprint !== fingerprint) {
+    return res.status(409).json({
+      success: false,
+      code: "IDEMPOTENCY_KEY_REUSED",
+      message: existing.isDeleted
+        ? "This idempotency key belongs to a batch that has since been deleted; nothing was created."
+        : "This idempotency key was already used to create a batch with different details; nothing was created.",
+    });
+  }
+  const createdByName = await resolveCreatedByName(existing.createdBy, tenantId);
+  return res.status(200).json({
+    message: "Batch was already created (same idempotency key); not created again.",
+    replayed: true,
+    data: enrichBatchWithDownloadUrl({ ...existing, createdBy: createdByName }),
+  });
+}
+
 export async function createBatchDetail(req, res) {
   try {
     const type = req.body?.type || req.query?.type;
@@ -131,6 +168,45 @@ export async function createBatchDetail(req, res) {
     const createdBy =
       req.user?.userId || req.user?.id || req.user?.sub || "unknown";
 
+    // Duplicate protection (P0 fix, 2026-12-28), before any side effect (blob upload, create). The
+    // key is read from the body only (the fields above also fall back to the query string).
+    const keyBody = req.body || {};
+    if (checkIdempotencyKey(keyBody)) {
+      return res.status(400).json({
+        success: false,
+        code: "IDEMPOTENCY_KEY_REQUIRED",
+        message:
+          "idempotencyKey is required: 8-128 letters, digits or . _ : - , one per new batch, reused only to retry that same batch.",
+      });
+    }
+    const idempotencyKey = keyBody.idempotencyKey;
+    const indexReady =
+      isBatchIdempotencyIndexReady() || (await ensureBatchIdempotencyIndex().catch(() => false));
+    if (!indexReady) {
+      return res.status(503).json({
+        success: false,
+        code: "IDEMPOTENCY_STORE_UNAVAILABLE",
+        message: "Batches cannot be created right now (duplicate protection is not ready). Nothing was saved; try again shortly.",
+      });
+    }
+    const idempotencyFingerprint = batchCreateFingerprint(
+      {
+        type,
+        batchDate: String(batchDate),
+        paymentDate: String(paymentDate),
+        referenceNumber: String(referenceNumber).trim(),
+        workLocation,
+        bank,
+        description,
+        comments,
+      },
+      req.file?.buffer || null,
+    );
+    const earlier = await BatchDetail.findOne({ tenantId, idempotencyKey }).lean();
+    if (earlier) {
+      return respondToRepeatedBatchKey(res, earlier, idempotencyFingerprint, tenantId);
+    }
+
     let fileBlobPath = null;
     let fileUrl = null;
     let fileName = null;
@@ -152,23 +228,39 @@ export async function createBatchDetail(req, res) {
       }
     }
 
-    const batch = await BatchDetail.create({
-      tenantId,
-      type,
-      batchDate: new Date(batchDate),
-      paymentDate: new Date(paymentDate),
-      workLocation,
-      bank,
-      batchStatus: "pending",
-      referenceNumber: referenceNumber.trim(),
-      description,
-      comments,
-      fileBlobPath,
-      fileUrl,
-      fileName,
-      fileContentType,
-      createdBy,
-    });
+    let batch;
+    try {
+      batch = await BatchDetail.create({
+        tenantId,
+        idempotencyKey,
+        idempotencyFingerprint,
+        type,
+        batchDate: new Date(batchDate),
+        paymentDate: new Date(paymentDate),
+        workLocation,
+        bank,
+        batchStatus: "pending",
+        referenceNumber: referenceNumber.trim(),
+        description,
+        comments,
+        fileBlobPath,
+        fileUrl,
+        fileName,
+        fileContentType,
+        createdBy,
+      });
+    } catch (err) {
+      // A concurrent request with the same key created the batch first: the unique
+      // {tenantId, idempotencyKey} index refused this one. Answer as for any repeat.
+      if (err?.code === 11000 && err?.keyPattern?.idempotencyKey) {
+        if (fileBlobPath) {
+          logger.warn({ fileBlobPath }, "[BatchDetail] duplicate create refused; uploaded file left unused");
+        }
+        const winner = await BatchDetail.findOne({ tenantId, idempotencyKey }).lean();
+        if (winner) return respondToRepeatedBatchKey(res, winner, idempotencyFingerprint, tenantId);
+      }
+      throw err;
+    }
 
     if (req.file && req.file.buffer) {
       try {
@@ -197,6 +289,7 @@ export async function createBatchDetail(req, res) {
         });
         return res.status(201).json({
           message: "Batch is created. File processing failed.",
+          replayed: false,
           data,
         });
       }
@@ -210,6 +303,7 @@ export async function createBatchDetail(req, res) {
     });
     return res.status(201).json({
       message: "Batch is created.",
+      replayed: false,
       data,
     });
   } catch (error) {

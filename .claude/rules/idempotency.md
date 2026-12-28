@@ -32,3 +32,21 @@ confirmed (`ensureIdempotencyIndexes()`, also retried on demand) it returns 503
 `IDEMPOTENCY_STORE_UNAVAILABLE` before claiming or writing anything. Matrix:
 `src/tests/manualPaymentDuplicate.test.mjs` and `manualPaymentIdempotencyGate.test.mjs` (real router,
 throwaway mongod).
+
+## Batch creation (Create Batch Payment, P0 fix 2026-12-28)
+
+`POST /batch-details` and the legacy `/api/create-batch` (same `createBatchDetail` handler, multipart)
+require `idempotencyKey` as a multipart **body** field (never read from the query string; 400
+`IDEMPOTENCY_KEY_REQUIRED` otherwise). The batch itself stores the key and
+`idempotencyFingerprint` (sha256 of the resolved fields and the uploaded file's content);
+`batchdetails` has a partial unique index `{tenantId, idempotencyKey}` for string keys
+(`tenant_idempotencyKey_unique`), so batches created before the fix are unaffected. It is created
+explicitly in `config/db.js` and the handler answers 503 `IDEMPOTENCY_STORE_UNAVAILABLE` until it is
+confirmed. The key is checked before any side effect (Azure blob upload, create): a repeat with the
+same request returns the existing batch (200, `replayed: true`) without importing the file again; the
+same key with any other field, file or no file, or a deleted batch's key, is 409
+`IDEMPOTENCY_KEY_REUSED`; a concurrent duplicate loses on the unique index and is answered as a
+repeat (its uploaded blob, if any, is left unused and logged). If the service stops after the batch
+is created but before the file is imported, the retry returns that batch as it is, the same state as
+the existing "Batch is created. File processing failed." answer. Matrix:
+`src/tests/batchCreateDuplicate.test.mjs` and `manualPaymentIdempotencyGate.test.mjs`.
