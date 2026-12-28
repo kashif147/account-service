@@ -497,7 +497,8 @@ test("H12-B Tenant B cannot queue Tenant A's batch for processing; no update iss
   const updates = [];
   const restore = patch(BatchDetail, {
     findOne: (f) => q(ownerOnly(f)),
-    updateOne: (f, u) => (updates.push(f), Promise.resolve({})),
+    // a driver-shaped result: the queue update now checks matchedCount (incomplete-import guard)
+    updateOne: (f, u) => (updates.push(f), Promise.resolve({ matchedCount: 1, modifiedCount: 1 })),
   });
   try {
     const res = mkRes();
