@@ -91,6 +91,7 @@ const { connectDB } = await import("../config/db.js");
 const { default: BatchDetail } = await import("../models/batch.detail.model.js");
 const { default: IdempotencyRecord } = await import("../models/idempotencyRecord.model.js");
 const { default: GL } = await import("../models/glTransaction.model.js");
+const { ADD_PROFILE_KEY_REBIND_MS } = await import("../controllers/batch.detail.controller.js");
 const { default: MaterializedBalance } = await import("../models/materializedBalance.model.js");
 const journal = await import("../controllers/journal.controller.js");
 const { ensureTenantChartOfAccounts } = await import("../services/coaProvisioning.service.js");
@@ -121,7 +122,7 @@ async function post(batchId, body, auth = CRM_A) {
   const text = await res.text();
   let json = null;
   try { json = JSON.parse(text); } catch { json = null; }
-  return { status: res.status, code: json?.code ?? null, replayed: json?.replayed, text };
+  return { status: res.status, code: json?.code ?? null, replayed: json?.replayed, keyOutcome: json?.keyOutcome, text };
 }
 
 let seq = 0;
@@ -219,6 +220,51 @@ test("same key with different details: 409 IDEMPOTENCY_KEY_REUSED, nothing added
     [409, "IDEMPOTENCY_KEY_REUSED", 409, "IDEMPOTENCY_KEY_REUSED", 409, "IDEMPOTENCY_KEY_REUSED"]);
   assert.equal((await entries(b)).length, 1);
   assert.equal((await entries(other)).length, 0);
+});
+
+// ---- the 409 says what the key was first used for (P0 key retention, 2026-12-28): the CRM keeps an
+// uncertain key until a response establishes that key's own outcome.
+test("409 for a reused key says whether its earlier payment was added, and what it was", { skip }, async () => {
+  const b = await newBatch();
+  assert.equal((await post(b.id, body(b, 1200, key("outcome")))).status, 200);
+  const r = await post(b.id, body(b, 1300, key("outcome")));
+  assert.deepEqual([r.status, r.code, r.keyOutcome], [409, "IDEMPOTENCY_KEY_REUSED", { applied: true, batchDetailId: b.id, membershipNumber: MEMBER, amountCents: 1200 }], r.text);
+  assert.equal((await entries(b)).length, 1);
+});
+
+const rawPending = (b, k, amountCents, ageMs) => IdempotencyRecord.collection.insertOne({
+  tenantId: TA, scope: "batch.add-profile", key: k, status: "pending", createdBy: "staff-1",
+  fingerprint: { batchDetailId: b.id, membershipNumber: MEMBER, amountCents },
+  createdAt: new Date(Date.now() - ageMs), updatedAt: new Date(Date.now() - ageMs),
+});
+
+test("a key claimed moments ago whose payment is not added yet: other details get 409 applied:false, nothing added or rebound", { skip }, async () => {
+  const b = await newBatch();
+  await rawPending(b, key("young"), 1400, 5 * 1000);
+  const r = await post(b.id, body(b, 1500, key("young")));
+  assert.deepEqual([r.status, r.code, r.keyOutcome?.applied, r.keyOutcome?.amountCents], [409, "IDEMPOTENCY_KEY_REUSED", false, 1400], r.text);
+  assert.equal((await entries(b)).length, 0);
+  assert.equal((await IdempotencyRecord.findOne({ tenantId: TA, key: key("young") }).lean()).fingerprint.amountCents, 1400);
+});
+
+test("a stalled claim (never added, older than the release time) is released to the new details: added once; the old details then get 409", { skip }, async () => {
+  const b = await newBatch();
+  await rawPending(b, key("stale"), 1600, ADD_PROFILE_KEY_REBIND_MS + 60 * 1000);
+  const r1 = await post(b.id, body(b, 1700, key("stale")));
+  assert.deepEqual([r1.status, r1.replayed], [200, false], r1.text);
+  const r2 = await post(b.id, body(b, 1600, key("stale")));
+  assert.deepEqual([r2.status, r2.code, r2.keyOutcome?.applied, r2.keyOutcome?.amountCents], [409, "IDEMPOTENCY_KEY_REUSED", true, 1700], r2.text);
+  const e = await entries(b);
+  assert.deepEqual(e.map((x) => x.fileRow.valueForPeriodSelected), [1700]);
+});
+
+test("an added payment's key is never released, however old: 409 applied:true", { skip }, async () => {
+  const b = await newBatch();
+  assert.equal((await post(b.id, body(b, 1800, key("old")))).status, 200);
+  await IdempotencyRecord.collection.updateOne({ tenantId: TA, key: key("old") }, { $set: { status: "pending", updatedAt: new Date(Date.now() - 24 * 3600 * 1000) } });
+  const r = await post(b.id, body(b, 1900, key("old")));
+  assert.deepEqual([r.status, r.keyOutcome?.applied, r.keyOutcome?.amountCents], [409, true, 1800], r.text);
+  assert.equal((await entries(b)).length, 1);
 });
 
 test("two separate payments with identical details (new key each): both are added", { skip }, async () => {

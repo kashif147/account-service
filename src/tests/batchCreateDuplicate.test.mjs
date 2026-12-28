@@ -133,7 +133,7 @@ async function create(f, { file = null, auth = CRM_A, route = "/api/batch-detail
   const text = await res.text();
   let json = null;
   try { json = JSON.parse(text); } catch { json = null; }
-  return { status: res.status, code: json?.code ?? null, replayed: json?.replayed, resumed: json?.fileImportResumed ?? false, message: json?.message, id: json?.data?._id ?? null, data: json?.data, text };
+  return { status: res.status, code: json?.code ?? null, replayed: json?.replayed, keyOutcome: json?.keyOutcome, resumed: json?.fileImportResumed ?? false, message: json?.message, id: json?.data?._id ?? null, data: json?.data, text };
 }
 const count = (tenantId = TA, extra = {}) => BatchDetail.countDocuments({ tenantId, ...extra });
 const key = (n) => `batch-key-${n}-0000-0000`;
@@ -417,4 +417,13 @@ test("a manual payment while the import is running: 503 BATCH_IMPORT_IN_PROGRESS
   const r2 = await create(f, { file: oneRow() });
   assert.deepEqual([r2.status, r2.code], [409, "BATCH_IMPORT_INCOMPLETE"], r2.text);
   assert.equal((await BatchDetail.findOne({ _id: r1.id, tenantId: TA }).lean()).batchPayments.length, 1);
+});
+
+test("409 for a reused batch key says which batch it created (P0 key retention)", { skip }, async () => {
+  const f = fields({ referenceNumber: "BR-OUTCOME", idempotencyKey: key("outcome") });
+  const r1 = await create(f);
+  assert.equal(r1.status, 201, r1.text);
+  const r2 = await create({ ...f, referenceNumber: "BR-OUTCOME-2" });
+  assert.deepEqual([r2.status, r2.code], [409, "IDEMPOTENCY_KEY_REUSED"], r2.text);
+  assert.deepEqual(r2.keyOutcome, { applied: true, batchId: r1.id, referenceNumber: "BR-OUTCOME", type: "deduction", isDeleted: false, fileImportStatus: null });
 });

@@ -26,7 +26,13 @@ off in production) with the request's fingerprint (batch, membership number, amo
 on the batch payment (`batchPayments[].idempotencyKey`). The payment is pushed with one conditional
 update (`"batchPayments.idempotencyKey": {$ne: key}`), so a retry, double click or concurrent
 duplicate adds at most one entry (200, `replayed: true` on repeats); the same key with other details
-is 409 `IDEMPOTENCY_KEY_REUSED`; a new key is a new payment even with identical details. The HTTP
+is 409 `IDEMPOTENCY_KEY_REUSED`; a new key is a new payment even with identical details. The 409
+carries `keyOutcome` {applied, batchDetailId, membershipNumber, amountCents}: what the key was first
+used for and whether that payment was added (P0 key retention, 2026-12-28: the CRM keeps an
+uncertain key until a response establishes that key's own outcome). A claim whose payment was never
+added (`pending`, no entry with the key) and untouched for `ADD_PROFILE_KEY_REBIND_MS` (2 min) is
+released to the new details; an added payment's key is never released. Before the push the handler
+checks the key is still bound to its request, so a request stalled past the release cannot add. The HTTP
 server listens before `connectDB` ends, so the handler fails closed: until the unique index is
 confirmed (`ensureIdempotencyIndexes()`, also retried on demand) it returns 503
 `IDEMPOTENCY_STORE_UNAVAILABLE` before claiming or writing anything. Matrix:
@@ -45,7 +51,8 @@ explicitly in `config/db.js` and the handler answers 503 `IDEMPOTENCY_STORE_UNAV
 confirmed. The key is checked before any side effect (Azure blob upload, create): a repeat with the
 same request returns the existing batch (200, `replayed: true`) without importing the file again; the
 same key with any other field, file or no file, or a deleted batch's key, is 409
-`IDEMPOTENCY_KEY_REUSED`; a concurrent duplicate loses on the unique index and is answered as a
+`IDEMPOTENCY_KEY_REUSED` (with `keyOutcome` {applied: true, batchId, referenceNumber, type, isDeleted,
+fileImportStatus}); a concurrent duplicate loses on the unique index and is answered as a
 repeat (its uploaded blob, if any, is left unused and logged). A batch created with a file carries
 `fileImportStatus` ("importing" until the import ends, then "completed" / "failed") and
 `fileImportStartedAt`. A repeat reports success (200 replayed) only when there is no file or the
