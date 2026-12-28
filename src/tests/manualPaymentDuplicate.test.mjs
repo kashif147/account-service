@@ -1,0 +1,276 @@
+// Manual Payment Entry duplicate-submission protection (P0 fix, 2026-12-28), through the REAL app
+// router (auth, CRM check, PDP permission, controller) against a REAL throwaway mongod (temp dbpath,
+// random localhost port), a fake PDP and a stub profile-service on 127.0.0.1. The database is
+// connected with the service's own connectDB and autoIndex off, as in production, so the unique
+// idempotency index tested here is the one connectDB creates. Fictional tenants, member and
+// batches; no credentials, no broker.
+//
+//   npm run test:node -- src/tests/manualPaymentDuplicate.test.mjs
+//
+// Skips (does not fail) when no mongod is on PATH.
+//
+// Contract: POST /api/batch-details/add-profile/:id requires `idempotencyKey` (8-128 of
+// [A-Za-z0-9._:-]) in the JSON body. The key is claimed per tenant (idempotencyRecords, unique
+// (tenantId, scope, key)) and stored on the batch payment; the payment is pushed only when no entry
+// of the batch carries the key. Same key + same details -> one payment (200, replayed on repeats);
+// same key + different details -> 409 IDEMPOTENCY_KEY_REUSED; a new key -> a new payment, even with
+// identical details.
+import test, { after } from "node:test";
+import assert from "node:assert";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import net from "node:net";
+import http from "node:http";
+import { spawn, spawnSync } from "node:child_process";
+import jwt from "jsonwebtoken";
+
+process.env.LOG_ROOT = process.env.LOG_ROOT || fs.mkdtempSync(path.join(os.tmpdir(), "as-dup-"));
+process.env.NODE_ENV = "test";
+process.env.NOTIFICATION_SERVICE_URL = "";
+process.env.JWT_SECRET = "manual-payment-duplicate-test-secret";
+delete process.env.AUTH_BYPASS_ENABLED;
+
+const SECRET = process.env.JWT_SECRET;
+const TA = "aaaaaaaaaaaaaaaaaaaaaaaa";
+const TB = "bbbbbbbbbbbbbbbbbbbbbbbb";
+const MEMBER = "B00099";
+const PROFILE_ID = "dddddddddddddddddddddddd";
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, "127.0.0.1", () => { const { port } = srv.address(); srv.close(() => resolve(port)); });
+    srv.on("error", reject);
+  });
+}
+function readBody(req) {
+  return new Promise((resolve) => { let b = ""; req.on("data", (c) => (b += c)); req.on("end", () => resolve(b)); });
+}
+const decode = (t) => { try { return jwt.verify(String(t || "").replace(/^Bearer /, ""), SECRET); } catch { return null; } };
+
+// fake PDP: permit exactly the permissions the token carries
+const pdp = http.createServer(async (req, res) => {
+  const body = JSON.parse((await readBody(req)) || "{}");
+  const claims = decode(body.token);
+  const permit = Boolean(claims && (claims.permissions || []).includes(`${body.resource}:${body.action}`));
+  res.setHeader("content-type", "application/json");
+  res.end(JSON.stringify(permit
+    ? { success: true, decision: "PERMIT", user: { id: claims.id, tenantId: claims.tenantId, userType: claims.userType, roles: claims.roles || [], permissions: claims.permissions || [] } }
+    : { success: false, decision: "DENY", reason: "TEST_PDP_DENY" }));
+});
+// stub profile-service: one fictional member; `profileDown` makes the lookup fail
+let profileDown = false;
+const profileSvc = http.createServer((req, res) => {
+  req.resume();
+  req.on("end", () => {
+    res.setHeader("content-type", "application/json");
+    if (profileDown) { res.statusCode = 503; return res.end("{}"); }
+    res.end(JSON.stringify({ data: [{ _id: PROFILE_ID, membershipNumber: MEMBER, personalInfo: { forename: "Alex", surname: "Example" }, contactInfo: {}, professionalDetails: {}, preferences: {} }] }));
+  });
+});
+await new Promise((r) => pdp.listen(0, "127.0.0.1", r));
+await new Promise((r) => profileSvc.listen(0, "127.0.0.1", r));
+process.env.POLICY_SERVICE_URL = `http://127.0.0.1:${pdp.address().port}`;
+process.env.PROFILE_SERVICE_URL = `http://127.0.0.1:${profileSvc.address().port}`;
+
+let mongodProc = null;
+let mongodDir = null;
+async function startThrowawayMongod() {
+  if (spawnSync("mongod", ["--version"]).status !== 0) return null;
+  mongodDir = fs.mkdtempSync(path.join(os.tmpdir(), "as-dup-mongod-"));
+  const port = await freePort();
+  mongodProc = spawn("mongod", ["--dbpath", mongodDir, "--port", String(port), "--bind_ip", "127.0.0.1", "--quiet"], { stdio: "ignore" });
+  return `mongodb://127.0.0.1:${port}/manual_payment_duplicate_test`;
+}
+const localDb = await startThrowawayMongod();
+const skip = localDb ? false : "no mongod on PATH";
+
+const mongoose = (await import("mongoose")).default;
+const { connectDB } = await import("../config/db.js");
+const { default: BatchDetail } = await import("../models/batch.detail.model.js");
+const { default: IdempotencyRecord } = await import("../models/idempotencyRecord.model.js");
+const { default: GL } = await import("../models/glTransaction.model.js");
+const { default: MaterializedBalance } = await import("../models/materializedBalance.model.js");
+const journal = await import("../controllers/journal.controller.js");
+const { ensureTenantChartOfAccounts } = await import("../services/coaProvisioning.service.js");
+const { default: app } = await import("../app.js");
+const appServer = app.listen(0, "127.0.0.1");
+await new Promise((r) => appServer.once("listening", r));
+
+after(async () => {
+  await new Promise((r) => appServer.close(r));
+  pdp.close();
+  profileSvc.close();
+  try { await mongoose.disconnect(); } catch { /* ignore */ }
+  if (mongodProc) mongodProc.kill("SIGTERM");
+  if (mongodDir) fs.rmSync(mongodDir, { recursive: true, force: true });
+});
+
+const bearer = (tenantId, permissions = ["accounts.journals:create"], id = "staff-1") =>
+  `Bearer ${jwt.sign({ id, sub: id, tenantId, userType: "CRM", roles: ["AM"], permissions }, SECRET, { expiresIn: "1h" })}`;
+const CRM_A = bearer(TA);
+const CRM_B = bearer(TB);
+
+async function post(batchId, body, auth = CRM_A) {
+  const res = await fetch(`http://127.0.0.1:${appServer.address().port}/api/batch-details/add-profile/${batchId}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: auth },
+    body: JSON.stringify(body),
+  });
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch { json = null; }
+  return { status: res.status, code: json?.code ?? null, replayed: json?.replayed, text };
+}
+
+let seq = 0;
+async function newBatch(tenantId = TA) {
+  const ref = `BR-D${++seq}`;
+  const b = await BatchDetail.create({
+    tenantId, type: "deduction", batchDate: new Date("2026-03-01"), paymentDate: new Date("2026-03-01"),
+    referenceNumber: ref, description: `Example ${ref}`, createdBy: "staff-1", batchPayments: [],
+  });
+  return { id: String(b._id), ref };
+}
+const body = (batch, amountCents, idempotencyKey, extra = {}) => ({
+  membershipNumber: MEMBER, memberName: "Alex Example", badgeReferenceNumber: batch.ref, amountCents, idempotencyKey, ...extra,
+});
+const entries = async (batch, tenantId = TA) =>
+  (await BatchDetail.findOne({ _id: batch.id, tenantId }).lean()).batchPayments;
+const key = (n) => `test-key-${n}-0000-0000`;
+
+test.before(async () => {
+  if (skip) return;
+  for (let i = 0; i < 50; i += 1) {
+    try { await connectDB(localDb, { autoIndex: false }); break; } catch { await new Promise((r) => setTimeout(r, 200)); }
+  }
+  await GL.syncIndexes();
+  await MaterializedBalance.syncIndexes();
+  await ensureTenantChartOfAccounts(TA);
+});
+
+test("connectDB creates the unique (tenantId, scope, key) idempotency index with autoIndex off", { skip }, async () => {
+  const idx = await IdempotencyRecord.collection.indexes();
+  const k = idx.find((i) => JSON.stringify(i.key) === JSON.stringify({ tenantId: 1, scope: 1, key: 1 }));
+  assert.ok(k && k.unique === true, JSON.stringify(idx));
+});
+
+test("no or malformed idempotencyKey: 400, nothing stored, no key claimed", { skip }, async () => {
+  const b = await newBatch();
+  for (const k of [undefined, null, "", "short", "has space in key", "a".repeat(129), 12345678, "kéy-with-accent-0001"]) {
+    const r = await post(b.id, body(b, 1515, k));
+    assert.equal(r.status, 400, `${JSON.stringify(k)}: ${r.text}`);
+    assert.equal(r.code, "IDEMPOTENCY_KEY_REQUIRED");
+  }
+  assert.equal((await entries(b)).length, 0);
+  assert.equal(await IdempotencyRecord.countDocuments({ tenantId: TA, "fingerprint.batchDetailId": b.id }), 0);
+});
+
+test("without accounts.journals:create: 403, nothing stored, no key claimed", { skip }, async () => {
+  const b = await newBatch();
+  const r = await post(b.id, body(b, 1515, key("perm")), bearer(TA, ["accounts.journals:read"]));
+  assert.equal(r.status, 403, r.text);
+  assert.equal((await entries(b)).length, 0);
+  assert.equal(await IdempotencyRecord.countDocuments({ tenantId: TA, key: key("perm") }), 0);
+});
+
+test("same key twice (a retry after a lost response): one payment; the second is a replay", { skip }, async () => {
+  const b = await newBatch();
+  const r1 = await post(b.id, body(b, 1515, key("retry")));
+  const r2 = await post(b.id, body(b, 1515, key("retry")));
+  assert.deepEqual([r1.status, r1.replayed, r2.status, r2.replayed], [200, false, 200, true], r1.text + r2.text);
+  const e = await entries(b);
+  assert.equal(e.length, 1);
+  assert.equal(e[0].fileRow.valueForPeriodSelected, 1515);
+  assert.equal(e[0].idempotencyKey, key("retry"));
+  const rec = await IdempotencyRecord.findOne({ tenantId: TA, scope: "batch.add-profile", key: key("retry") }).lean();
+  assert.equal(rec.status, "completed");
+});
+
+test("10 concurrent submissions with one key (double clicks): exactly one payment", { skip }, async () => {
+  const b = await newBatch();
+  const rs = await Promise.all(Array.from({ length: 10 }, () => post(b.id, body(b, 2020, key("burst")))));
+  assert.ok(rs.every((r) => r.status === 200), rs.map((r) => r.status).join(","));
+  assert.equal(rs.filter((r) => r.replayed === false).length, 1);
+  assert.equal((await entries(b)).length, 1);
+  assert.equal(await IdempotencyRecord.countDocuments({ tenantId: TA, key: key("burst") }), 1);
+});
+
+test("same key with different details: 409 IDEMPOTENCY_KEY_REUSED, nothing added", { skip }, async () => {
+  const b = await newBatch();
+  const other = await newBatch();
+  assert.equal((await post(b.id, body(b, 1000, key("reuse")))).status, 200);
+  const amount = await post(b.id, body(b, 1001, key("reuse")));
+  const member = await post(b.id, body(b, 1000, key("reuse"), { membershipNumber: "B00098" }));
+  const batch = await post(other.id, body(other, 1000, key("reuse")));
+  assert.deepEqual([amount.status, amount.code, member.status, member.code, batch.status, batch.code],
+    [409, "IDEMPOTENCY_KEY_REUSED", 409, "IDEMPOTENCY_KEY_REUSED", 409, "IDEMPOTENCY_KEY_REUSED"]);
+  assert.equal((await entries(b)).length, 1);
+  assert.equal((await entries(other)).length, 0);
+});
+
+test("two separate payments with identical details (new key each): both are added", { skip }, async () => {
+  const b = await newBatch();
+  const r1 = await post(b.id, body(b, 32600, key("sep-1")));
+  const r2 = await post(b.id, body(b, 32600, key("sep-2")));
+  assert.deepEqual([r1.status, r1.replayed, r2.status, r2.replayed], [200, false, 200, false]);
+  const e = await entries(b);
+  assert.deepEqual(e.map((x) => [x.membershipNumber, x.fileRow.valueForPeriodSelected]), [[MEMBER, 32600], [MEMBER, 32600]]);
+});
+
+test("keys are tenant-scoped: the same key in another tenant is a separate payment", { skip }, async () => {
+  const a = await newBatch(TA);
+  const b = await newBatch(TB);
+  const ra = await post(a.id, body(a, 500, key("tenant")));
+  const rb = await post(b.id, body(b, 500, key("tenant")), CRM_B);
+  assert.deepEqual([ra.status, ra.replayed, rb.status, rb.replayed], [200, false, 200, false], ra.text + rb.text);
+  assert.equal((await entries(a, TA)).length, 1);
+  assert.equal((await entries(b, TB)).length, 1);
+  assert.equal(await IdempotencyRecord.countDocuments({ key: key("tenant") }), 2);
+  // tenant B cannot add to tenant A's batch, with or without A's key
+  const cross = await post(a.id, body(a, 500, key("tenant")), CRM_B);
+  assert.equal(cross.status, 404, cross.text);
+  assert.equal((await entries(a, TA)).length, 1);
+});
+
+test("failure recovery: a failed member lookup stores and claims nothing; the retry with the same key adds once", { skip }, async () => {
+  const b = await newBatch();
+  profileDown = true;
+  const r1 = await post(b.id, body(b, 777, key("recover")));
+  profileDown = false;
+  assert.notEqual(r1.status, 200, r1.text);
+  assert.equal((await entries(b)).length, 0);
+  // the member lookup runs before the key is claimed, so nothing is recorded for a failed lookup
+  assert.equal(await IdempotencyRecord.countDocuments({ tenantId: TA, key: key("recover") }), 0);
+  const r2 = await post(b.id, body(b, 777, key("recover")));
+  const r3 = await post(b.id, body(b, 777, key("recover")));
+  assert.deepEqual([r2.status, r2.replayed, r3.status, r3.replayed], [200, false, 200, true]);
+  assert.equal((await entries(b)).length, 1);
+});
+
+test("crash recovery: a key claimed without its payment (pending) completes on retry, once", { skip }, async () => {
+  const b = await newBatch();
+  await IdempotencyRecord.create({ tenantId: TA, scope: "batch.add-profile", key: key("crash"), fingerprint: { batchDetailId: b.id, membershipNumber: MEMBER, amountCents: 999 } });
+  const r = await post(b.id, body(b, 999, key("crash")));
+  assert.deepEqual([r.status, r.replayed], [200, false], r.text);
+  assert.equal((await entries(b)).length, 1);
+  assert.equal((await IdempotencyRecord.findOne({ tenantId: TA, key: key("crash") }).lean()).status, "completed");
+});
+
+test("retried submission, then batch processing: ledger and member balance posted once", { skip }, async () => {
+  const b = await newBatch();
+  await post(b.id, body(b, 1515, key("ledger")));
+  await post(b.id, body(b, 1515, key("ledger")));
+  await Promise.all([post(b.id, body(b, 1515, key("ledger"))), post(b.id, body(b, 1515, key("ledger")))]);
+  const e = await entries(b);
+  assert.equal(e.length, 1);
+  const credit = async () => (await MaterializedBalance.find({ tenantId: TA, memberId: MEMBER, accountCode: "2020" }).lean()).reduce((s, x) => s + x.amount, 0);
+  const before = await credit();
+  const out = await journal.runProcessBatchPayments(new Date("2026-03-02"), e, "deduction", { tenantId: TA, userId: "staff-1" });
+  assert.equal(out.failed, 0, JSON.stringify(out.errors));
+  const txns = await GL.find({ tenantId: TA, _id: { $in: out.results.map((x) => x.id) } }).lean();
+  const lines = txns.flatMap((t) => t.entries);
+  const sum = (dc) => lines.filter((l) => l.dc === dc).reduce((s, l) => s + l.amount, 0);
+  assert.deepEqual([txns.length, sum("D"), sum("C"), (await credit()) - before], [1, 1515, 1515, -1515]);
+});

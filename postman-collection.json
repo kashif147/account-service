@@ -689,7 +689,7 @@
             "url": { "raw": "{{baseUrl}}/api/batch-details/add-profile/{{batchDetailId}}", "host": ["{{baseUrl}}"], "path": ["api", "batch-details", "add-profile", "{{batchDetailId}}"] },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"membershipNumber\": \"M12345\",\n  \"memberName\": \"Jane Doe\",\n  \"badgeReferenceNumber\": \"BATCH-REF-001\",\n  \"amountCents\": 10050\n}"
+              "raw": "{\n  \"membershipNumber\": \"M12345\",\n  \"memberName\": \"Jane Doe\",\n  \"badgeReferenceNumber\": \"BATCH-REF-001\",\n  \"amountCents\": 10050,\n  \"idempotencyKey\": \"9f1c2b8e-4d3a-4f6b-8c1e-2a7d5e9b0c41\"\n}"
             }
           }
         },
