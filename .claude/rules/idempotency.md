@@ -27,12 +27,17 @@ on the batch payment (`batchPayments[].idempotencyKey`). The payment is pushed w
 update (`"batchPayments.idempotencyKey": {$ne: key}`), so a retry, double click or concurrent
 duplicate adds at most one entry (200, `replayed: true` on repeats); the same key with other details
 is 409 `IDEMPOTENCY_KEY_REUSED`; a new key is a new payment even with identical details. The 409
-carries `keyOutcome` {applied, batchDetailId, membershipNumber, amountCents}: what the key was first
-used for and whether that payment was added (P0 key retention, 2026-12-28: the CRM keeps an
-uncertain key until a response establishes that key's own outcome). A claim whose payment was never
-added (`pending`, no entry with the key) and untouched for `ADD_PROFILE_KEY_REBIND_MS` (2 min) is
-released to the new details; an added payment's key is never released. Before the push the handler
-checks the key is still bound to its request, so a request stalled past the release cannot add. The HTTP
+carries `keyOutcome` {applied, released, batchDetailId, membershipNumber, amountCents}: what the key
+was first used for and whether that payment was added (P0 key retention, 2026-12-28: the CRM keeps
+an uncertain key until a response establishes that key's own outcome). Each claim carries a
+`claimId` (same-details retries continue it). A claim whose payment was never added (`pending`, no
+entry with the key) and untouched for `ADD_PROFILE_KEY_RELEASE_MS` (2 min) is RELEASED when other
+details arrive: the key is retired for good (any later use, the original details too, is 409
+`released`), never handed to other details. Completion (`pending`/`completed` -> `completed`) and
+release (`pending` -> `released`) are compare-and-set on status + claimId, so exactly one wins; a
+request that was only slow and pushes its payment after the release fails its completion and pulls
+the payment back out (`$pull` by key) before answering 409. A completed key is never released.
+Remaining window: such a pulled payment exists for the milliseconds between its push and its pull. The HTTP
 server listens before `connectDB` ends, so the handler fails closed: until the unique index is
 confirmed (`ensureIdempotencyIndexes()`, also retried on demand) it returns 503
 `IDEMPOTENCY_STORE_UNAVAILABLE` before claiming or writing anything. Matrix:

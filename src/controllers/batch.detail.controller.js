@@ -854,23 +854,41 @@ export const MAX_MANUAL_PAYMENT_CENTS = 100000;
 
 const ADD_PROFILE_SCOPE = "batch.add-profile";
 // A key claimed for a payment that was never added (the request stopped between the claim and the
-// conditional push) is released to other details after this long, so the CRM, which keeps a key
-// until its outcome is known, is never stuck with it (P0 key retention, 2026-12-28).
-export const ADD_PROFILE_KEY_REBIND_MS = 2 * 60 * 1000;
+// conditional push) is RELEASED - retired for good, never reused - once untouched for this long, so
+// the CRM, which keeps a key until its outcome is known, learns that it was not applied (P0 key
+// retention, 2026-12-28). Release and completion are compare-and-set on the record (status +
+// claimId): if the original request was only slow and adds its payment after the release, its
+// completion fails and it takes the payment back out (see addPaymentToBatch).
+export const ADD_PROFILE_KEY_RELEASE_MS = 2 * 60 * 1000;
 
 /** What an add-profile key was first used for, and whether that payment was added. */
 async function addProfileKeyOutcome(prior, tenantId, key) {
   const fp = prior?.fingerprint || {};
+  const released = prior?.status === "released";
   const entry =
-    fp.batchDetailId && mongoose.isValidObjectId(fp.batchDetailId)
+    !released && fp.batchDetailId && mongoose.isValidObjectId(fp.batchDetailId)
       ? await BatchDetail.exists({ _id: fp.batchDetailId, tenantId, "batchPayments.idempotencyKey": key })
       : null;
   return {
-    applied: prior?.status === "completed" || Boolean(entry),
+    applied: !released && (prior?.status === "completed" || Boolean(entry)),
+    released,
     batchDetailId: fp.batchDetailId ?? null,
     membershipNumber: fp.membershipNumber ?? null,
     amountCents: fp.amountCents ?? null,
   };
+}
+
+function keyReusedResponse(res, keyOutcome) {
+  return res.status(409).json({
+    success: false,
+    code: "IDEMPOTENCY_KEY_REUSED",
+    keyOutcome,
+    message: keyOutcome.applied
+      ? "This idempotency key was already used: that earlier payment entry was added. Nothing new was added."
+      : keyOutcome.released
+        ? "The earlier payment entry with this idempotency key was not added, and the key is retired. Nothing was added; submit again to add this payment."
+        : "This idempotency key belongs to an earlier payment entry that has not completed yet. Nothing was added; try again in a few minutes.",
+  });
 }
 const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9._:-]{8,128}$/;
 
@@ -1019,12 +1037,14 @@ export async function addPaymentToBatch(req, res) {
       membershipNumber: membershipNumberTrimmed,
       amountCents: amountInCents,
     };
+    let claimId = uuidv4();
     try {
       await IdempotencyRecord.create({
         tenantId,
         scope: ADD_PROFILE_SCOPE,
         key: idempotencyKey,
         fingerprint,
+        claimId,
         createdBy: req.user?.id || req.userId || null,
       });
     } catch (err) {
@@ -1035,28 +1055,32 @@ export async function addPaymentToBatch(req, res) {
         prior.fingerprint?.batchDetailId === fingerprint.batchDetailId &&
         prior.fingerprint?.membershipNumber === fingerprint.membershipNumber &&
         prior.fingerprint?.amountCents === fingerprint.amountCents;
-      if (!same) {
-        const keyOutcome = await addProfileKeyOutcome(prior, tenantId, idempotencyKey);
+      if (!prior || prior.status === "released") {
+        // a retired key is never used again, with any details
+        return keyReusedResponse(res, await addProfileKeyOutcome(prior, tenantId, idempotencyKey));
+      }
+      if (same) {
+        // a retry of the same entry continues the same claim
+        claimId = prior.claimId ?? null;
+      } else {
+        let keyOutcome = await addProfileKeyOutcome(prior, tenantId, idempotencyKey);
         const stale =
           !keyOutcome.applied &&
           prior.status === "pending" &&
-          new Date(prior.updatedAt).getTime() < Date.now() - ADD_PROFILE_KEY_REBIND_MS;
-        const rebound = stale
-          ? await IdempotencyRecord.updateOne(
-              { _id: prior._id, status: "pending", updatedAt: prior.updatedAt },
-              { $set: { fingerprint, createdBy: req.user?.id || req.userId || null } },
-            )
-          : null;
-        if (rebound?.modifiedCount !== 1) {
-          return res.status(409).json({
-            success: false,
-            code: "IDEMPOTENCY_KEY_REUSED",
-            keyOutcome,
-            message: keyOutcome.applied
-              ? "This idempotency key was already used: that earlier payment entry was added. Nothing new was added."
-              : "This idempotency key belongs to an earlier payment entry that has not completed yet. Nothing was added; try again in a few minutes.",
-          });
+          new Date(prior.updatedAt).getTime() < Date.now() - ADD_PROFILE_KEY_RELEASE_MS;
+        if (stale) {
+          // compare-and-set: of several requests releasing the key, one moves it; the rest re-read
+          await IdempotencyRecord.updateOne(
+            { _id: prior._id, status: "pending", claimId: prior.claimId ?? null },
+            { $set: { status: "released" } },
+          );
+          keyOutcome = await addProfileKeyOutcome(
+            await IdempotencyRecord.findOne({ _id: prior._id, tenantId }).lean(),
+            tenantId,
+            idempotencyKey,
+          );
         }
+        return keyReusedResponse(res, keyOutcome);
       }
     }
 
@@ -1072,24 +1096,6 @@ export async function addPaymentToBatch(req, res) {
     const paymentEntry =
       batchPaymentProcess.buildBatchPaymentEntryFromProfile(profile, fileRow);
     paymentEntry.idempotencyKey = idempotencyKey;
-    // the key may have been released to other details while this request stalled (see
-    // ADD_PROFILE_KEY_REBIND_MS): add the payment only while the key is still bound to it
-    const stillMine = await IdempotencyRecord.exists({
-      tenantId,
-      scope: ADD_PROFILE_SCOPE,
-      key: idempotencyKey,
-      "fingerprint.batchDetailId": fingerprint.batchDetailId,
-      "fingerprint.membershipNumber": fingerprint.membershipNumber,
-      "fingerprint.amountCents": fingerprint.amountCents,
-    });
-    if (!stillMine) {
-      return res.status(409).json({
-        success: false,
-        code: "IDEMPOTENCY_KEY_REUSED",
-        keyOutcome: { applied: false, batchDetailId: null, membershipNumber: null, amountCents: null },
-        message: "This idempotency key was released to another payment entry. Nothing was added.",
-      });
-    }
     // never while the batch's file is being imported: the import replaces the batch's rows as a
     // whole and would drop this payment (an import stopped by a restart no longer blocks it)
     const pushed = await BatchDetail.updateOne(
@@ -1129,10 +1135,34 @@ export async function addPaymentToBatch(req, res) {
       }
       replayed = true;
     }
-    await IdempotencyRecord.updateOne(
-      { tenantId, scope: ADD_PROFILE_SCOPE, key: idempotencyKey },
+    // the payment is final only once this claim completes (compare-and-set on its claimId). If the
+    // key was released meanwhile (this request stalled past ADD_PROFILE_KEY_RELEASE_MS), the
+    // payment is taken back out: a released key never has a payment.
+    const completed = await IdempotencyRecord.updateOne(
+      {
+        tenantId,
+        scope: ADD_PROFILE_SCOPE,
+        key: idempotencyKey,
+        claimId: claimId ?? null,
+        status: { $in: ["pending", "completed"] },
+      },
       { $set: { status: "completed" } },
     );
+    if (completed.matchedCount !== 1) {
+      await BatchDetail.updateOne(
+        { _id: batch._id, tenantId },
+        { $pull: { batchPayments: { idempotencyKey } } },
+      );
+      logger.warn({ batchDetailId: String(batch._id) }, "[BatchDetail] add-profile: key released while the request stalled; payment taken back out");
+      return keyReusedResponse(
+        res,
+        await addProfileKeyOutcome(
+          await IdempotencyRecord.findOne({ tenantId, scope: ADD_PROFILE_SCOPE, key: idempotencyKey }).lean(),
+          tenantId,
+          idempotencyKey,
+        ),
+      );
+    }
 
     const updated = await loadBatchDetailEnriched(batch._id, req, tenantId);
 
