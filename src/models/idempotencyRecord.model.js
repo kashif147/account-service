@@ -15,7 +15,12 @@ const IdempotencyRecordSchema = new Schema(
     scope: { type: String, required: true },
     key: { type: String, required: true },
     fingerprint: { type: Schema.Types.Mixed, required: true },
-    status: { type: String, enum: ["pending", "completed"], required: true, default: "pending" },
+    // pending -> completed (the protected write is final) or pending -> released (it never happened
+    // and the key is retired for good; see addPaymentToBatch). Both moves are compare-and-set on
+    // status + claimId, so exactly one wins.
+    status: { type: String, enum: ["pending", "completed", "released"], required: true, default: "pending" },
+    // identifies the request (and its same-details retries) that made the claim
+    claimId: { type: String, default: null },
     createdBy: { type: String, default: null },
   },
   { collection: "idempotencyRecords", strict: "throw", timestamps: true, versionKey: false },
