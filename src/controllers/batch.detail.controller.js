@@ -12,6 +12,10 @@ import * as batchPaymentProcess from "../services/batch.payment.process.service.
 import { enrichBatchDetailWithMembershipStatus } from "../services/batch.membershipStatus.service.js";
 import logger from "../config/logger.js";
 import { publisher } from "../rabbitMQ/index.js";
+import IdempotencyRecord, {
+  ensureIdempotencyIndexes,
+  isIdempotencyStoreReady,
+} from "../models/idempotencyRecord.model.js";
 
 /**
  * Trusted tenant for this request: set by ensureAuthenticated and re-pinned by
@@ -655,6 +659,22 @@ export async function excludeBatchPaymentsToExceptions(req, res) {
  */
 export const MAX_MANUAL_PAYMENT_CENTS = 100000;
 
+const ADD_PROFILE_SCOPE = "batch.add-profile";
+const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9._:-]{8,128}$/;
+
+/** null when `body.idempotencyKey` is usable, else `{ code, message }` for a 400. */
+export function checkIdempotencyKey(body) {
+  const key = body.idempotencyKey;
+  if (typeof key !== "string" || !IDEMPOTENCY_KEY_RE.test(key)) {
+    return {
+      code: "IDEMPOTENCY_KEY_REQUIRED",
+      message:
+        "idempotencyKey is required: 8-128 letters, digits or . _ : - , one per payment entry, reused only to retry that same entry.",
+    };
+  }
+  return null;
+}
+
 /** null when `body.amountCents` meets the contract, else `{ code, message }` for a 400. */
 export function checkAmountCents(body) {
   if (Object.prototype.hasOwnProperty.call(body, "amount")) {
@@ -713,6 +733,16 @@ export async function addPaymentToBatch(req, res) {
       return res.status(400).json({ success: false, ...amountCheck });
     }
     const amountInCents = body.amountCents;
+    // Duplicate-submission protection (P0 fix, 2026-12-28): every entry carries an idempotency key.
+    // The key is claimed per tenant (idempotencyRecords, unique index) and stored on the entry; the
+    // entry is pushed only when no entry of the batch has the same key (one atomic update), so a
+    // double click, a retry or a concurrent duplicate adds at most one payment. A new key is a new
+    // payment, even with identical details.
+    const keyCheck = checkIdempotencyKey(body);
+    if (keyCheck) {
+      return res.status(400).json({ success: false, ...keyCheck });
+    }
+    const idempotencyKey = body.idempotencyKey;
 
     if (!membershipNumberTrimmed) {
       return res.status(400).json({
@@ -763,6 +793,46 @@ export async function addPaymentToBatch(req, res) {
       });
     }
 
+    // Fail closed: nothing is claimed or written until the unique key index is confirmed.
+    const storeReady = isIdempotencyStoreReady() || (await ensureIdempotencyIndexes().catch(() => false));
+    if (!storeReady) {
+      return res.status(503).json({
+        success: false,
+        code: "IDEMPOTENCY_STORE_UNAVAILABLE",
+        message: "Payments cannot be added right now (duplicate protection is not ready). Nothing was saved; try again shortly.",
+      });
+    }
+    const fingerprint = {
+      batchDetailId: String(batch._id),
+      membershipNumber: membershipNumberTrimmed,
+      amountCents: amountInCents,
+    };
+    try {
+      await IdempotencyRecord.create({
+        tenantId,
+        scope: ADD_PROFILE_SCOPE,
+        key: idempotencyKey,
+        fingerprint,
+        createdBy: req.user?.id || req.userId || null,
+      });
+    } catch (err) {
+      if (err?.code !== 11000) throw err;
+      const prior = await IdempotencyRecord.findOne({ tenantId, scope: ADD_PROFILE_SCOPE, key: idempotencyKey }).lean();
+      const same =
+        prior &&
+        prior.fingerprint?.batchDetailId === fingerprint.batchDetailId &&
+        prior.fingerprint?.membershipNumber === fingerprint.membershipNumber &&
+        prior.fingerprint?.amountCents === fingerprint.amountCents;
+      if (!same) {
+        return res.status(409).json({
+          success: false,
+          code: "IDEMPOTENCY_KEY_REUSED",
+          message:
+            "This idempotency key was already used for a different payment entry. Use a new key for a new payment.",
+        });
+      }
+    }
+
     const fileRow = {
       membershipNumber: membershipNumberTrimmed,
       lastName: null,
@@ -774,9 +844,36 @@ export async function addPaymentToBatch(req, res) {
 
     const paymentEntry =
       batchPaymentProcess.buildBatchPaymentEntryFromProfile(profile, fileRow);
-    batch.batchPayments = batch.batchPayments || [];
-    batch.batchPayments.push(paymentEntry);
-    await batch.save();
+    paymentEntry.idempotencyKey = idempotencyKey;
+    const pushed = await BatchDetail.updateOne(
+      {
+        _id: batch._id,
+        tenantId,
+        isDeleted: false,
+        "batchPayments.idempotencyKey": { $ne: idempotencyKey },
+      },
+      { $push: { batchPayments: paymentEntry } },
+    );
+    let replayed = false;
+    if (pushed.modifiedCount !== 1) {
+      const holder = await BatchDetail.exists({
+        _id: batch._id,
+        tenantId,
+        isDeleted: false,
+        "batchPayments.idempotencyKey": idempotencyKey,
+      });
+      if (!holder) {
+        return res.status(404).json({
+          success: false,
+          message: "Batch detail not found. Please check the batch ID.",
+        });
+      }
+      replayed = true;
+    }
+    await IdempotencyRecord.updateOne(
+      { tenantId, scope: ADD_PROFILE_SCOPE, key: idempotencyKey },
+      { $set: { status: "completed" } },
+    );
 
     const updated = await loadBatchDetailEnriched(batch._id, req, tenantId);
 
@@ -790,7 +887,10 @@ export async function addPaymentToBatch(req, res) {
       createdBy: createdByName,
     });
     return res.status(200).json({
-      message: "Payment added to batch successfully.",
+      message: replayed
+        ? "Payment was already added to batch (same idempotency key); not added again."
+        : "Payment added to batch successfully.",
+      replayed,
       data,
     });
   } catch (error) {

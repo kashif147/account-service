@@ -150,7 +150,7 @@ async function addProfile(amountFields) {
   const batch = await newBatch(ref);
   const r = await callController(
     batchCtl.addPaymentToBatch,
-    reqFor({ params: { batchDetailId: String(batch._id) }, body: { membershipNumber: MEMBER, memberName: "Alex Example", badgeReferenceNumber: ref, ...amountFields } }),
+    reqFor({ params: { batchDetailId: String(batch._id) }, body: { membershipNumber: MEMBER, memberName: "Alex Example", badgeReferenceNumber: ref, idempotencyKey: `amount-path-${ref}-key`, ...amountFields } }),
   );
   const saved = await BatchDetail.findOne({ _id: batch._id, tenantId: TENANT }).lean();
   return { r, saved };

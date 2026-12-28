@@ -53,6 +53,16 @@ export async function connectDB(
   } catch (e) {
     logger.warn({ err: e.message, collection: "serviceAuthNonces" }, "Service-auth nonce index creation failed");
   }
+  // Persistent idempotency keys (Manual Payment Entry): the unique (tenantId, scope, key) index is
+  // what refuses a second claim, so it is created explicitly like the nonce store above. Until it
+  // is confirmed, add-profile refuses (503) instead of accepting submissions without it.
+  try {
+    const { ensureIdempotencyIndexes } = await import("../models/idempotencyRecord.model.js");
+    const ok = await ensureIdempotencyIndexes();
+    logger.info({ collection: "idempotencyRecords", uniqueIndexConfirmed: ok }, "Idempotency record indexes ensured");
+  } catch (e) {
+    logger.warn({ err: e.message, collection: "idempotencyRecords" }, "Idempotency record index creation failed");
+  }
   return mongoose.connection;
 }
 

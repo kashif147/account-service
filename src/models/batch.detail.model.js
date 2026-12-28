@@ -117,6 +117,9 @@ const BatchDetailSchema = new mongoose.Schema(
         grade: { type: String, default: null, trim: true },
         primarySection: { type: String, default: null, trim: true },
         valueAddedServices: { type: Boolean, default: false },
+        // Manual Payment Entry only: the request's idempotency key. add-profile pushes an entry
+        // only when no entry of the batch carries the same key (atomic, one document).
+        idempotencyKey: { type: String, default: undefined },
         fileRow: {
           membershipNumber: { type: String, default: null, trim: true },
           lastName: { type: String, default: null, trim: true },
