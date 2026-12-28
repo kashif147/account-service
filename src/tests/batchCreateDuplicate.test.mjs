@@ -479,3 +479,12 @@ test("409 for a reused batch key says which batch it created (P0 key retention)"
   assert.deepEqual([r2.status, r2.code], [409, "IDEMPOTENCY_KEY_REUSED"], r2.text);
   assert.deepEqual(r2.keyOutcome, { applied: true, batchId: r1.id, referenceNumber: "BR-OUTCOME", type: "deduction", isDeleted: false, fileImportStatus: null });
 });
+
+test("409 for a reused batch key says which batch it created (P0 key retention)", { skip }, async () => {
+  const f = fields({ referenceNumber: "BR-OUTCOME", idempotencyKey: key("outcome") });
+  const r1 = await create(f);
+  assert.equal(r1.status, 201, r1.text);
+  const r2 = await create({ ...f, referenceNumber: "BR-OUTCOME-2" });
+  assert.deepEqual([r2.status, r2.code], [409, "IDEMPOTENCY_KEY_REUSED"], r2.text);
+  assert.deepEqual(r2.keyOutcome, { applied: true, batchId: r1.id, referenceNumber: "BR-OUTCOME", type: "deduction", isDeleted: false, fileImportStatus: null });
+});
