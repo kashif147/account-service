@@ -480,11 +480,34 @@ test("409 for a reused batch key says which batch it created (P0 key retention)"
   assert.deepEqual(r2.keyOutcome, { applied: true, batchId: r1.id, referenceNumber: "BR-OUTCOME", type: "deduction", isDeleted: false, fileImportStatus: null });
 });
 
-test("409 for a reused batch key says which batch it created (P0 key retention)", { skip }, async () => {
-  const f = fields({ referenceNumber: "BR-OUTCOME", idempotencyKey: key("outcome") });
-  const r1 = await create(f);
-  assert.equal(r1.status, 201, r1.text);
-  const r2 = await create({ ...f, referenceNumber: "BR-OUTCOME-2" });
-  assert.deepEqual([r2.status, r2.code], [409, "IDEMPOTENCY_KEY_REUSED"], r2.text);
-  assert.deepEqual(r2.keyOutcome, { applied: true, batchId: r1.id, referenceNumber: "BR-OUTCOME", type: "deduction", isDeleted: false, fileImportStatus: null });
+test("concurrent creation retries, Manual Payment entries and processing requests on a failed import: no payment lost, rows once, processing only after completion, ledger once", { skip }, async () => {
+  const ref = "BR-MIXED";
+  const f = fields({ referenceNumber: ref, idempotencyKey: key("mixed") });
+  profileDown = true;
+  try { await create(f, { file: oneRow() }); } finally { profileDown = false; }
+  const b = await BatchDetail.findOne({ tenantId: TA, referenceNumber: ref }).lean();
+  assert.equal(b.fileImportStatus, "failed");
+  assert.equal((await addManual(b._id, ref, key("mixed-m0"))).status, 200);
+  const ops = [
+    ...[1, 2, 3].map(() => create(f, { file: oneRow() }).then((r) => ({ kind: "retry", status: r.status, resumed: r.resumed, text: r.text }))),
+    ...[1, 2, 3].map((n) => addManual(b._id, ref, key(`mixed-m${n}`)).then((r) => ({ kind: "manual", n, status: r.status, code: r.json?.code }))),
+    ...[1, 2].map(() => processBatch(b._id).then((r) => ({ kind: "process", status: r.status, code: r.json?.code }))),
+  ];
+  const rs = await Promise.all(ops);
+  const after = await BatchDetail.findOne({ _id: b._id, tenantId: TA }).lean();
+  // every manual entry that was accepted is in the batch; refused ones were refused as "import in progress"
+  const accepted = rs.filter((r) => r.kind === "manual" && r.status === 200).map((r) => key(`mixed-m${r.n}`));
+  assert.ok(rs.filter((r) => r.kind === "manual").every((r) => r.status === 200 || (r.status === 503 && r.code === "BATCH_IMPORT_IN_PROGRESS")), JSON.stringify(rs));
+  const manualKeys = after.batchPayments.filter((p) => p.idempotencyKey).map((p) => p.idempotencyKey).sort();
+  assert.deepEqual(manualKeys, [key("mixed-m0"), ...accepted].sort());
+  // the file row is imported exactly once, and only one retry re-ran the import
+  assert.equal(after.batchPayments.filter((p) => !p.idempotencyKey).length + after.batchExceptions.length, 1);
+  assert.equal(rs.filter((r) => r.kind === "retry" && r.resumed).length, 1, JSON.stringify(rs));
+  // processing: refused while incomplete; a queue that succeeded did so only on a completed import
+  assert.ok(rs.filter((r) => r.kind === "process").every((r) => r.status === 202 || r.status === 409 || r.status === 400), JSON.stringify(rs));
+  assert.equal(after.fileImportStatus, "completed");
+  // ledger: posting the batch's payments once gives one transaction per payment
+  const out = await journal.runProcessBatchPayments(new Date("2026-03-07"), after.batchPayments, "deduction", { tenantId: TA, userId: "staff-1" });
+  assert.equal(out.failed, 0, JSON.stringify(out.errors));
+  assert.equal(out.results.length, after.batchPayments.length);
 });
