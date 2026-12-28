@@ -104,7 +104,7 @@ after(async () => {
   profileSvc.close();
   try { await mongoose.disconnect(); } catch { /* ignore */ }
   if (mongodProc) mongodProc.kill("SIGTERM");
-  if (mongodDir) fs.rmSync(mongodDir, { recursive: true, force: true });
+  if (mongodDir) { try { fs.rmSync(mongodDir, { recursive: true, force: true }); } catch { /* mongod still closing */ } }
 });
 
 const bearer = (tenantId, permissions = ["accounts.journals:create"], id = "staff-1") =>
@@ -195,6 +195,17 @@ test("10 concurrent submissions with one key (double clicks): exactly one paymen
   assert.equal(rs.filter((r) => r.replayed === false).length, 1);
   assert.equal((await entries(b)).length, 1);
   assert.equal(await IdempotencyRecord.countDocuments({ tenantId: TA, key: key("burst") }), 1);
+});
+
+test("service restart between attempts: the retry with the same key is still a replay", { skip }, async () => {
+  const b = await newBatch();
+  const r1 = await post(b.id, body(b, 4242, key("restart")));
+  // the key lives in the database, not in process memory: reconnect as a restarted service would
+  await mongoose.disconnect();
+  await connectDB(localDb, { autoIndex: false });
+  const r2 = await post(b.id, body(b, 4242, key("restart")));
+  assert.deepEqual([r1.status, r1.replayed, r2.status, r2.replayed], [200, false, 200, true], r1.text + r2.text);
+  assert.equal((await entries(b)).length, 1);
 });
 
 test("same key with different details: 409 IDEMPOTENCY_KEY_REUSED, nothing added", { skip }, async () => {

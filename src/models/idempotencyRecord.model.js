@@ -22,4 +22,32 @@ const IdempotencyRecordSchema = new Schema(
 );
 IdempotencyRecordSchema.index({ tenantId: 1, scope: 1, key: 1 }, { unique: true });
 
-export default mongoose.models.IdempotencyRecord || mongoose.model("IdempotencyRecord", IdempotencyRecordSchema);
+const IdempotencyRecord =
+  mongoose.models.IdempotencyRecord || mongoose.model("IdempotencyRecord", IdempotencyRecordSchema);
+export default IdempotencyRecord;
+
+// Fail-closed readiness: the unique index IS the duplicate check, so writes that rely on it must
+// not run until it is confirmed to exist (the HTTP server starts listening before connectDB ends,
+// and autoIndex is off in production). ensureIdempotencyIndexes() creates it and confirms it from
+// the server's own index list; callers check isIdempotencyStoreReady() and refuse (503) otherwise.
+let ready = false;
+let pending = null;
+export function isIdempotencyStoreReady() {
+  return ready;
+}
+export async function ensureIdempotencyIndexes() {
+  if (ready) return true;
+  if (!pending) {
+    pending = (async () => {
+      await IdempotencyRecord.createIndexes();
+      const idx = await IdempotencyRecord.collection.indexes();
+      ready = idx.some(
+        (i) => i.unique === true && JSON.stringify(i.key) === JSON.stringify({ tenantId: 1, scope: 1, key: 1 }),
+      );
+      return ready;
+    })().finally(() => {
+      pending = null;
+    });
+  }
+  return pending;
+}

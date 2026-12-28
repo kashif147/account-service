@@ -12,7 +12,10 @@ import * as batchPaymentProcess from "../services/batch.payment.process.service.
 import { enrichBatchDetailWithMembershipStatus } from "../services/batch.membershipStatus.service.js";
 import logger from "../config/logger.js";
 import { publisher } from "../rabbitMQ/index.js";
-import IdempotencyRecord from "../models/idempotencyRecord.model.js";
+import IdempotencyRecord, {
+  ensureIdempotencyIndexes,
+  isIdempotencyStoreReady,
+} from "../models/idempotencyRecord.model.js";
 
 /**
  * Trusted tenant for this request: set by ensureAuthenticated and re-pinned by
@@ -790,6 +793,15 @@ export async function addPaymentToBatch(req, res) {
       });
     }
 
+    // Fail closed: nothing is claimed or written until the unique key index is confirmed.
+    const storeReady = isIdempotencyStoreReady() || (await ensureIdempotencyIndexes().catch(() => false));
+    if (!storeReady) {
+      return res.status(503).json({
+        success: false,
+        code: "IDEMPOTENCY_STORE_UNAVAILABLE",
+        message: "Payments cannot be added right now (duplicate protection is not ready). Nothing was saved; try again shortly.",
+      });
+    }
     const fingerprint = {
       batchDetailId: String(batch._id),
       membershipNumber: membershipNumberTrimmed,

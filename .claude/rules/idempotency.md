@@ -26,5 +26,9 @@ off in production) with the request's fingerprint (batch, membership number, amo
 on the batch payment (`batchPayments[].idempotencyKey`). The payment is pushed with one conditional
 update (`"batchPayments.idempotencyKey": {$ne: key}`), so a retry, double click or concurrent
 duplicate adds at most one entry (200, `replayed: true` on repeats); the same key with other details
-is 409 `IDEMPOTENCY_KEY_REUSED`; a new key is a new payment even with identical details. Matrix:
-`src/tests/manualPaymentDuplicate.test.mjs` (real router, throwaway mongod).
+is 409 `IDEMPOTENCY_KEY_REUSED`; a new key is a new payment even with identical details. The HTTP
+server listens before `connectDB` ends, so the handler fails closed: until the unique index is
+confirmed (`ensureIdempotencyIndexes()`, also retried on demand) it returns 503
+`IDEMPOTENCY_STORE_UNAVAILABLE` before claiming or writing anything. Matrix:
+`src/tests/manualPaymentDuplicate.test.mjs` and `manualPaymentIdempotencyGate.test.mjs` (real router,
+throwaway mongod).
