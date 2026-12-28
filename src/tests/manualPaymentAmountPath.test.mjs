@@ -11,7 +11,8 @@
 // Monetary-unit contract: add-profile takes `amountCents`, a JSON number that is a positive whole
 // number of cents; the old `amount` field (whose unit was ambiguous: the CRM drawer sent cents, the
 // handler read euros, so entries posted 100 times too large) is refused with 400 and nothing is
-// stored. The file import reads euros from the sheet and stores / posts cents (unchanged). The CRM
+// stored; an entry above EUR 1,000.00 (100000 cents) is refused too. The file import reads euros
+// from the sheet and stores / posts cents (unchanged; the limit applies to manual entries only). The CRM
 // drawer's request body is pinned in the CRM's manualPaymentAmount.contract test.
 import test from "node:test";
 import assert from "node:assert";
@@ -221,6 +222,17 @@ for (const [label, euros, , oldBody] of CASES) {
   });
   test(`amount in euros "${euros}" (${label}): refused, never guessed`, { skip }, async () => {
     await assertRefused({ amount: euros }, "AMOUNT_UNIT_AMBIGUOUS");
+  });
+}
+
+test("amountCents at the EUR 1,000.00 limit (100000): stored, posted and credited", { skip }, async () => {
+  const p = await manualEntry({ amountCents: 100000 });
+  assert.deepEqual([p.stored, p.debit, p.credit, p.balanceDelta], [100000, 100000, 100000, -100000]);
+});
+
+for (const cents of [100001, 1000000]) {
+  test(`amountCents ${cents} above the EUR 1,000.00 limit: refused, nothing stored or posted`, { skip }, async () => {
+    await assertRefused({ amountCents: cents }, "AMOUNT_ABOVE_LIMIT");
   });
 }
 

@@ -647,6 +647,14 @@ export async function excludeBatchPaymentsToExceptions(req, res) {
   }
 }
 
+/**
+ * Largest Manual Payment Entry (owner, 2026-12-28): EUR 1,000.00. The highest annual fee is
+ * EUR 326 and a member a full year unpaid can be cancelled, so a larger entry is an input error.
+ * Applies to the entry's combined total (the CRM sums Arrears + Current + Advance before sending),
+ * and keeps any batch (up to 5,000 entries) far inside the safe integer range.
+ */
+export const MAX_MANUAL_PAYMENT_CENTS = 100000;
+
 /** null when `body.amountCents` meets the contract, else `{ code, message }` for a 400. */
 export function checkAmountCents(body) {
   if (Object.prototype.hasOwnProperty.call(body, "amount")) {
@@ -662,6 +670,12 @@ export function checkAmountCents(body) {
       code: "INVALID_AMOUNT_CENTS",
       message:
         "amountCents is required and must be a whole number of cents greater than zero (EUR 15.15 = 1515).",
+    };
+  }
+  if (cents > MAX_MANUAL_PAYMENT_CENTS) {
+    return {
+      code: "AMOUNT_ABOVE_LIMIT",
+      message: "A manual payment entry cannot exceed EUR 1,000.00 (amountCents 100000).",
     };
   }
   return null;
