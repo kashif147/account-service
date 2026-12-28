@@ -60,13 +60,18 @@ import completed. A running import (under `BATCH_IMPORT_STALE_MS`, 10 min) is 50
 `BATCH_IMPORT_IN_PROGRESS`; a failed or stopped (stale) one is claimed by one conditional update and
 run again with the repeat's file (the same file: the fingerprint includes it), reported as 200 with
 `fileImportResumed: true` or 502 `BATCH_IMPORT_FAILED`; a batch no longer pending is 409
-`BATCH_IMPORT_INCOMPLETE`, as is one holding a Manual Payment Entry payment (an entry with an
-`idempotencyKey`, checked in the claim's filter): a re-run never replaces those. Conversely
+`BATCH_IMPORT_INCOMPLETE`. Manual Payment Entry payments (entries with an `idempotencyKey`) are not
+file rows: `processBatchDetailWithBuffer` replaces only the imported rows and keeps them, so a re-run
+never drops one. Conversely
 `add-profile` does not push onto a batch whose import is running (503 `BATCH_IMPORT_IN_PROGRESS`;
 an import stopped longer than `BATCH_IMPORT_STALE_MS` no longer blocks it). The blob re-import
 `processBatchDetail` in `batch.payment.process.service.js` has no caller and does not set the
 status. The import replaces the batch's payments and exceptions as a whole, so a
 re-run cannot duplicate imported rows; ledger entries are only posted when the batch is processed.
-The first request's own answer for a failed import is unchanged (201 "Batch is created. File
-processing failed."). Matrix:
+The first request's own answer for a failed import is 201 with `code: "BATCH_IMPORT_FAILED"` and
+`data.fileImportStatus: "failed"` (the CRM keeps the key, so submitting again re-runs the import).
+A batch whose import is `importing` or `failed` is never queued for processing
+(`POST /batch-details/process/:id`: 409 `BATCH_IMPORT_INCOMPLETE`, also checked in the queue
+update's filter); batches created before the fix carry no status and are unaffected. Recovery: the
+creating request again (same tab), or delete the pending batch and create it again. Matrix:
 `src/tests/batchCreateDuplicate.test.mjs` and `manualPaymentIdempotencyGate.test.mjs`.

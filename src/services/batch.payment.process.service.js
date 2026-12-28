@@ -338,6 +338,9 @@ export async function processBatchDetailWithBuffer(
   tenantId = null,
   req = null,
 ) {
+  // Manual Payment Entry payments (they carry an idempotencyKey) are not file rows: an import, also a
+  // re-run of a failed one, replaces only the imported rows and keeps them (P0, 2026-12-28)
+  const manualEntries = (batchDetail.batchPayments || []).filter((p) => p?.idempotencyKey);
   const rows = parseRows(buffer);
   logger.info(
     {
@@ -349,7 +352,7 @@ export async function processBatchDetailWithBuffer(
   );
 
   if (rows.length === 0) {
-    batchDetail.batchPayments = [];
+    batchDetail.batchPayments = [...manualEntries];
     batchDetail.batchExceptions = [];
     await batchDetail.save();
     return {
@@ -471,7 +474,7 @@ export async function processBatchDetailWithBuffer(
     }
   }
 
-  batchDetail.batchPayments = batchPayments;
+  batchDetail.batchPayments = [...batchPayments, ...manualEntries];
   batchDetail.batchExceptions = batchExceptions;
   await batchDetail.save();
 

@@ -391,7 +391,7 @@ const addManual = (batchId, ref, k) => fetch(`http://127.0.0.1:${port()}/api/bat
   body: JSON.stringify({ membershipNumber: MEMBER, memberName: "Alex Example", badgeReferenceNumber: ref, amountCents: 2020, idempotencyKey: k }),
 }).then(async (r) => ({ status: r.status, json: await r.json().catch(() => null) }));
 
-test("a manual payment added after a failed import survives a retry of the creation: 409, nothing replaced", { skip }, async () => {
+test("a manual payment added after a failed import is kept when the retry re-runs the import", { skip }, async () => {
   const f = fields({ referenceNumber: "BR-MANUAL", idempotencyKey: key("manual") });
   profileDown = true;
   try { await create(f, { file: oneRow() }); } finally { profileDown = false; }
@@ -399,12 +399,18 @@ test("a manual payment added after a failed import survives a retry of the creat
   const m = await addManual(b._id, "BR-MANUAL", key("manual-entry"));
   assert.equal(m.status, 200, JSON.stringify(m.json));
   const r = await create(f, { file: oneRow() });
-  assert.deepEqual([r.status, r.code], [409, "BATCH_IMPORT_INCOMPLETE"], r.text);
+  assert.deepEqual([r.status, r.replayed, r.resumed], [200, true, true], r.text);
   const after = await BatchDetail.findOne({ _id: b._id, tenantId: TA }).lean();
-  assert.deepEqual([after.batchPayments.length, after.batchPayments[0].idempotencyKey, after.fileImportStatus], [1, key("manual-entry"), "failed"]);
+  const manual = after.batchPayments.filter((p) => p.idempotencyKey);
+  assert.deepEqual([after.fileImportStatus, after.batchPayments.length + after.batchExceptions.length, manual.length, manual[0].idempotencyKey], ["completed", 2, 1, key("manual-entry")]);
+  // a second retry replays: nothing imported or added again
+  const r2 = await create(f, { file: oneRow() });
+  assert.deepEqual([r2.status, r2.resumed], [200, false], r2.text);
+  const again = await BatchDetail.findOne({ _id: b._id, tenantId: TA }).lean();
+  assert.equal(again.batchPayments.length + again.batchExceptions.length, 2);
 });
 
-test("a manual payment while the import is running: 503 BATCH_IMPORT_IN_PROGRESS, not added; added once the import stopped", { skip }, async () => {
+test("a manual payment while the import is running: 503 BATCH_IMPORT_IN_PROGRESS, not added; added once the import stopped, and kept by the re-run", { skip }, async () => {
   const f = fields({ referenceNumber: "BR-MANRUN", idempotencyKey: key("manrun") });
   const r1 = await create(f, { file: oneRow() });
   await BatchDetail.updateOne({ _id: r1.id, tenantId: TA }, { $set: { fileImportStatus: "importing", fileImportStartedAt: new Date(), batchPayments: [], batchExceptions: [] } });
@@ -415,8 +421,54 @@ test("a manual payment while the import is running: 503 BATCH_IMPORT_IN_PROGRESS
   const m2 = await addManual(r1.id, "BR-MANRUN", key("manrun-entry"));
   assert.equal(m2.status, 200, JSON.stringify(m2.json));
   const r2 = await create(f, { file: oneRow() });
-  assert.deepEqual([r2.status, r2.code], [409, "BATCH_IMPORT_INCOMPLETE"], r2.text);
+  assert.deepEqual([r2.status, r2.resumed], [200, true], r2.text);
+  const after = await BatchDetail.findOne({ _id: r1.id, tenantId: TA }).lean();
+  assert.deepEqual([after.fileImportStatus, after.batchPayments.filter((p) => p.idempotencyKey).length], ["completed", 1]);
+});
+
+// ---- an incomplete import is never processed or reported as imported (P0, owner 2026-12-28)
+const processBatch = (batchId) => fetch(`http://127.0.0.1:${port()}/api/batch-details/process/${batchId}`, {
+  method: "POST",
+  headers: { authorization: CRM_A, "content-type": "application/json" },
+  body: "{}",
+}).then(async (r) => ({ status: r.status, json: await r.json().catch(() => null) }));
+
+test("the first request of a failed import answers 201 with code BATCH_IMPORT_FAILED and fileImportStatus failed", { skip }, async () => {
+  profileDown = true;
+  let r;
+  try { r = await create(fields({ referenceNumber: "BR-FIRSTFAIL", idempotencyKey: key("firstfail") }), { file: oneRow() }); } finally { profileDown = false; }
+  assert.deepEqual([r.status, r.code, r.data?.fileImportStatus], [201, "BATCH_IMPORT_FAILED", "failed"], r.text);
+});
+
+for (const [label, state] of [["failed", "failed"], ["still importing", "importing"]]) {
+  test(`a batch whose import is ${label} cannot be processed, even with a manual payment in it: 409, still pending`, { skip }, async () => {
+    const ref = `BR-NOPROC-${state}`;
+    const r1 = await create(fields({ referenceNumber: ref, idempotencyKey: key(`noproc-${state}`) }), { file: oneRow() });
+    await BatchDetail.updateOne({ _id: r1.id, tenantId: TA }, { $set: { fileImportStatus: state, fileImportStartedAt: new Date(Date.now() - BATCH_IMPORT_STALE_MS - 1000), batchPayments: [], batchExceptions: [] } });
+    assert.equal((await addManual(r1.id, ref, key(`noproc-entry-${state}`))).status, 200);
+    const p = await processBatch(r1.id);
+    assert.deepEqual([p.status, p.json?.code], [409, "BATCH_IMPORT_INCOMPLETE"], JSON.stringify(p.json));
+    assert.equal((await BatchDetail.findOne({ _id: r1.id, tenantId: TA }).lean()).batchStatus, "pending");
+  });
+}
+
+test("a completed import, and a batch created before the fix (no import status), can still be queued for processing", { skip }, async () => {
+  const r1 = await create(fields({ referenceNumber: "BR-PROCOK", idempotencyKey: key("procok") }), { file: oneRow() });
   assert.equal((await BatchDetail.findOne({ _id: r1.id, tenantId: TA }).lean()).batchPayments.length, 1);
+  const p1 = await processBatch(r1.id);
+  assert.equal(p1.status, 202, JSON.stringify(p1.json));
+  // a batch as created before the fix: the same imported row, no key and no import status
+  const imported = (await BatchDetail.findOne({ _id: r1.id, tenantId: TA }).lean()).batchPayments[0];
+  const legacy = await BatchDetail.create({
+    tenantId: TA, type: "deduction", batchDate: new Date("2026-03-01"), paymentDate: new Date("2026-03-01"),
+    referenceNumber: "BR-LEGACY-PROC", createdBy: "staff-1", batchPayments: [imported],
+  });
+  const p2 = await processBatch(legacy._id);
+  assert.equal(p2.status, 202, JSON.stringify(p2.json));
+  assert.deepEqual(
+    (await BatchDetail.find({ _id: { $in: [r1.id, legacy._id] }, tenantId: TA }).lean()).map((b) => b.batchStatus).sort(),
+    ["queued", "queued"],
+  );
 });
 
 test("409 for a reused batch key says which batch it created (P0 key retention)", { skip }, async () => {

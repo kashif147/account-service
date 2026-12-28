@@ -165,10 +165,9 @@ async function respondToRepeatedBatchKey(res, existing, fingerprint, tenantId, r
       message: "This batch was created and its file is still being imported. Nothing new was created; try again shortly.",
     });
   }
-  // a Manual Payment Entry payment added to the batch since (it carries an idempotencyKey) would be
-  // lost when the import replaces the batch's rows: never re-run over one
-  const hasManualEntries = (existing.batchPayments || []).some((p) => p?.idempotencyKey);
-  if (existing.batchStatus !== "pending" || !req.file?.buffer || hasManualEntries) {
+  // Manual Payment Entry payments added since are kept by the re-run (processBatchDetailWithBuffer
+  // replaces only the imported rows)
+  if (existing.batchStatus !== "pending" || !req.file?.buffer) {
     return res.status(409).json({
       success: false,
       code: "BATCH_IMPORT_INCOMPLETE",
@@ -185,7 +184,6 @@ async function respondToRepeatedBatchKey(res, existing, fingerprint, tenantId, r
       batchStatus: "pending",
       fileImportStatus: status,
       fileImportStartedAt: existing.fileImportStartedAt ?? null,
-      "batchPayments.idempotencyKey": { $exists: false },
     },
     { $set: { fileImportStatus: "importing", fileImportStartedAt: new Date() } },
     { new: true },
@@ -386,8 +384,11 @@ export async function createBatchDetail(req, res) {
           ...saved,
           createdBy: createdByName,
         });
+        // the batch exists but its rows were not imported: never reported as a successful import
+        // (the CRM keeps the key, so submitting again re-runs the import; see idempotency.md)
         return res.status(201).json({
           message: "Batch is created. File processing failed.",
+          code: "BATCH_IMPORT_FAILED",
           replayed: false,
           data,
         });
@@ -1214,10 +1215,22 @@ export async function processBatchDetail(req, res) {
       });
     }
 
+    // a batch whose file import is running, failed or was interrupted is never processed: its
+    // imported rows are missing or incomplete (P0, owner 2026-12-28)
+    const INCOMPLETE_IMPORT = ["importing", "failed"];
+    if (INCOMPLETE_IMPORT.includes(batch.fileImportStatus)) {
+      return res.status(409).json({
+        success: false,
+        code: "BATCH_IMPORT_INCOMPLETE",
+        fileImportStatus: batch.fileImportStatus,
+        message: "This batch's file import did not complete, so it cannot be processed. Submit the batch creation again to finish the import, or delete the batch and create it again.",
+      });
+    }
+
     const userId = req.user?.userId || req.user?.id || req.user?.sub || null;
 
-    await BatchDetail.updateOne(
-      { _id: batchDetailId, tenantId, isDeleted: false },
+    const queued = await BatchDetail.updateOne(
+      { _id: batchDetailId, tenantId, isDeleted: false, fileImportStatus: { $nin: INCOMPLETE_IMPORT } },
       {
         $set: {
           batchStatus: "queued",
@@ -1231,6 +1244,13 @@ export async function processBatchDetail(req, res) {
         },
       }
     );
+    if (queued.matchedCount !== 1) {
+      return res.status(409).json({
+        success: false,
+        code: "BATCH_IMPORT_INCOMPLETE",
+        message: "This batch's file import did not complete, so it cannot be processed. Submit the batch creation again to finish the import, or delete the batch and create it again.",
+      });
+    }
 
     try {
       await publisher.publish(
