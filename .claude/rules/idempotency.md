@@ -53,7 +53,12 @@ import completed. A running import (under `BATCH_IMPORT_STALE_MS`, 10 min) is 50
 `BATCH_IMPORT_IN_PROGRESS`; a failed or stopped (stale) one is claimed by one conditional update and
 run again with the repeat's file (the same file: the fingerprint includes it), reported as 200 with
 `fileImportResumed: true` or 502 `BATCH_IMPORT_FAILED`; a batch no longer pending is 409
-`BATCH_IMPORT_INCOMPLETE`. The import replaces the batch's payments and exceptions as a whole, so a
+`BATCH_IMPORT_INCOMPLETE`, as is one holding a Manual Payment Entry payment (an entry with an
+`idempotencyKey`, checked in the claim's filter): a re-run never replaces those. Conversely
+`add-profile` does not push onto a batch whose import is running (503 `BATCH_IMPORT_IN_PROGRESS`;
+an import stopped longer than `BATCH_IMPORT_STALE_MS` no longer blocks it). The blob re-import
+`processBatchDetail` in `batch.payment.process.service.js` has no caller and does not set the
+status. The import replaces the batch's payments and exceptions as a whole, so a
 re-run cannot duplicate imported rows; ledger entries are only posted when the batch is processed.
 The first request's own answer for a failed import is unchanged (201 "Batch is created. File
 processing failed."). Matrix:

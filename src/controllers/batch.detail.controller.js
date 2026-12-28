@@ -151,7 +151,10 @@ async function respondToRepeatedBatchKey(res, existing, fingerprint, tenantId, r
       message: "This batch was created and its file is still being imported. Nothing new was created; try again shortly.",
     });
   }
-  if (existing.batchStatus !== "pending" || !req.file?.buffer) {
+  // a Manual Payment Entry payment added to the batch since (it carries an idempotencyKey) would be
+  // lost when the import replaces the batch's rows: never re-run over one
+  const hasManualEntries = (existing.batchPayments || []).some((p) => p?.idempotencyKey);
+  if (existing.batchStatus !== "pending" || !req.file?.buffer || hasManualEntries) {
     return res.status(409).json({
       success: false,
       code: "BATCH_IMPORT_INCOMPLETE",
@@ -167,6 +170,7 @@ async function respondToRepeatedBatchKey(res, existing, fingerprint, tenantId, r
       batchStatus: "pending",
       fileImportStatus: status,
       fileImportStartedAt: existing.fileImportStartedAt ?? null,
+      "batchPayments.idempotencyKey": { $exists: false },
     },
     { $set: { fileImportStatus: "importing", fileImportStartedAt: new Date() } },
     { new: true },
@@ -1019,12 +1023,18 @@ export async function addPaymentToBatch(req, res) {
     const paymentEntry =
       batchPaymentProcess.buildBatchPaymentEntryFromProfile(profile, fileRow);
     paymentEntry.idempotencyKey = idempotencyKey;
+    // never while the batch's file is being imported: the import replaces the batch's rows as a
+    // whole and would drop this payment (an import stopped by a restart no longer blocks it)
     const pushed = await BatchDetail.updateOne(
       {
         _id: batch._id,
         tenantId,
         isDeleted: false,
         "batchPayments.idempotencyKey": { $ne: idempotencyKey },
+        $or: [
+          { fileImportStatus: { $ne: "importing" } },
+          { fileImportStartedAt: { $lt: new Date(Date.now() - BATCH_IMPORT_STALE_MS) } },
+        ],
       },
       { $push: { batchPayments: paymentEntry } },
     );
@@ -1037,6 +1047,14 @@ export async function addPaymentToBatch(req, res) {
         "batchPayments.idempotencyKey": idempotencyKey,
       });
       if (!holder) {
+        const importing = await BatchDetail.exists({ _id: batch._id, tenantId, isDeleted: false, fileImportStatus: "importing" });
+        if (importing) {
+          return res.status(503).json({
+            success: false,
+            code: "BATCH_IMPORT_IN_PROGRESS",
+            message: "This batch's file is still being imported. The payment was not added; try again shortly.",
+          });
+        }
         return res.status(404).json({
           success: false,
           message: "Batch detail not found. Please check the batch ID.",

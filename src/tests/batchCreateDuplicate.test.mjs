@@ -383,3 +383,38 @@ test("retries and a resumed import, then batch processing: ledger and member bal
   assert.deepEqual([txns.length, sum("D"), sum("C"), (await credit()) - before], [1, 1515, 1515, -1515]);
   assert.equal(await count(TA, { referenceNumber: "BR-LEDGER" }), 1);
 });
+
+// ---- Manual Payment Entry on a batch whose import is incomplete (review finding, 2026-12-28)
+const addManual = (batchId, ref, k) => fetch(`http://127.0.0.1:${port()}/api/batch-details/add-profile/${batchId}`, {
+  method: "POST",
+  headers: { authorization: CRM_A, "content-type": "application/json" },
+  body: JSON.stringify({ membershipNumber: MEMBER, memberName: "Alex Example", badgeReferenceNumber: ref, amountCents: 2020, idempotencyKey: k }),
+}).then(async (r) => ({ status: r.status, json: await r.json().catch(() => null) }));
+
+test("a manual payment added after a failed import survives a retry of the creation: 409, nothing replaced", { skip }, async () => {
+  const f = fields({ referenceNumber: "BR-MANUAL", idempotencyKey: key("manual") });
+  profileDown = true;
+  try { await create(f, { file: oneRow() }); } finally { profileDown = false; }
+  const b = await BatchDetail.findOne({ tenantId: TA, referenceNumber: "BR-MANUAL" }).lean();
+  const m = await addManual(b._id, "BR-MANUAL", key("manual-entry"));
+  assert.equal(m.status, 200, JSON.stringify(m.json));
+  const r = await create(f, { file: oneRow() });
+  assert.deepEqual([r.status, r.code], [409, "BATCH_IMPORT_INCOMPLETE"], r.text);
+  const after = await BatchDetail.findOne({ _id: b._id, tenantId: TA }).lean();
+  assert.deepEqual([after.batchPayments.length, after.batchPayments[0].idempotencyKey, after.fileImportStatus], [1, key("manual-entry"), "failed"]);
+});
+
+test("a manual payment while the import is running: 503 BATCH_IMPORT_IN_PROGRESS, not added; added once the import stopped", { skip }, async () => {
+  const f = fields({ referenceNumber: "BR-MANRUN", idempotencyKey: key("manrun") });
+  const r1 = await create(f, { file: oneRow() });
+  await BatchDetail.updateOne({ _id: r1.id, tenantId: TA }, { $set: { fileImportStatus: "importing", fileImportStartedAt: new Date(), batchPayments: [], batchExceptions: [] } });
+  const m1 = await addManual(r1.id, "BR-MANRUN", key("manrun-entry"));
+  assert.deepEqual([m1.status, m1.json?.code], [503, "BATCH_IMPORT_IN_PROGRESS"]);
+  assert.equal((await BatchDetail.findOne({ _id: r1.id, tenantId: TA }).lean()).batchPayments.length, 0);
+  await BatchDetail.updateOne({ _id: r1.id, tenantId: TA }, { $set: { fileImportStartedAt: new Date(Date.now() - BATCH_IMPORT_STALE_MS - 1000) } });
+  const m2 = await addManual(r1.id, "BR-MANRUN", key("manrun-entry"));
+  assert.equal(m2.status, 200, JSON.stringify(m2.json));
+  const r2 = await create(f, { file: oneRow() });
+  assert.deepEqual([r2.status, r2.code], [409, "BATCH_IMPORT_INCOMPLETE"], r2.text);
+  assert.equal((await BatchDetail.findOne({ _id: r1.id, tenantId: TA }).lean()).batchPayments.length, 1);
+});
