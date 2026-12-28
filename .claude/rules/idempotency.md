@@ -37,6 +37,10 @@ details arrive: the key is retired for good (any later use, the original details
 release (`pending` -> `released`) are compare-and-set on status + claimId, so exactly one wins; a
 request that was only slow and pushes its payment after the release fails its completion and pulls
 the payment back out (`$pull` by key) before answering 409. A completed key is never released.
+Only a batch that is still pending takes a payment (`PENDING_BATCH`: case-insensitive "pending", or
+no status), checked in the push's own filter; a queued, processing or processed batch answers 409
+`BATCH_NOT_PENDING` and retires this request's own claim (`keyOutcome.released`, definitive for the
+CRM), while a same-key retry of a payment added before the batch moved on is still a replay.
 Remaining window: such a pulled payment exists for the milliseconds between its push and its pull. The HTTP
 server listens before `connectDB` ends, so the handler fails closed: until the unique index is
 confirmed (`ensureIdempotencyIndexes()`, also retried on demand) it returns 503

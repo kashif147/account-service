@@ -61,13 +61,13 @@ const pdp = http.createServer(async (req, res) => {
 });
 // stub profile-service: one fictional member; `profileDown` makes the lookup fail
 let profileDown = false;
-const profileSvc = http.createServer((req, res) => {
-  req.resume();
-  req.on("end", () => {
-    res.setHeader("content-type", "application/json");
-    if (profileDown) { res.statusCode = 503; return res.end("{}"); }
-    res.end(JSON.stringify({ data: [{ _id: PROFILE_ID, membershipNumber: MEMBER, personalInfo: { forename: "Alex", surname: "Example" }, contactInfo: {}, professionalDetails: {}, preferences: {} }] }));
-  });
+const profileSvc = http.createServer(async (req, res) => {
+  const asked = JSON.parse((await readBody(req)) || "{}").membershipNumbers || [];
+  res.setHeader("content-type", "application/json");
+  if (profileDown) { res.statusCode = 503; return res.end("{}"); }
+  // only the fictional members exist (in the caller's tenant, as profile-service scopes the lookup)
+  const number = asked.length === 0 ? MEMBER : asked.find((n) => n === MEMBER || n === "B00098");
+  res.end(JSON.stringify({ data: number ? [{ _id: PROFILE_ID, membershipNumber: number, personalInfo: { forename: "Alex", surname: "Example" }, contactInfo: {}, professionalDetails: {}, preferences: {} }] : [] }));
 });
 await new Promise((r) => pdp.listen(0, "127.0.0.1", r));
 await new Promise((r) => profileSvc.listen(0, "127.0.0.1", r));
@@ -404,4 +404,68 @@ test("retried submission, then batch processing: ledger and member balance poste
   const lines = txns.flatMap((t) => t.entries);
   const sum = (dc) => lines.filter((l) => l.dc === dc).reduce((s, l) => s + l.amount, 0);
   assert.deepEqual([txns.length, sum("D"), sum("C"), (await credit()) - before], [1, 1515, 1515, -1515]);
+});
+
+// ---- P1 (owner, 2026-12-28): the API validates on its own; invalid requests create nothing
+const financialCounts = async () => ({
+  records: await IdempotencyRecord.countDocuments({ tenantId: TA }),
+  entries: (await BatchDetail.find({ tenantId: TA }).lean()).reduce((n, b) => n + (b.batchPayments || []).length, 0),
+  gl: await GL.countDocuments({ tenantId: TA }),
+});
+
+test("invalid requests sent straight to the API create no payment, no key claim and no ledger entry", { skip }, async () => {
+  const b = await newBatch();
+  const otherTenant = await newBatch(TB);
+  const before = await financialCounts();
+  const cases = [
+    ["no member", body(b, 1000, key("v1"), { membershipNumber: "" }), CRM_A, b.id, 400],
+    ["unknown member", body(b, 1000, key("v2"), { membershipNumber: "B99999" }), CRM_A, b.id, 404],
+    ["no batch reference", body(b, 1000, key("v3"), { badgeReferenceNumber: "" }), CRM_A, b.id, 400],
+    ["another batch's reference", body(b, 1000, key("v4"), { badgeReferenceNumber: "BR-OTHER" }), CRM_A, b.id, 400],
+    ["another tenant's batch", body(otherTenant, 1000, key("v5")), CRM_A, otherTenant.id, 404],
+    ["no such batch", body(b, 1000, key("v6")), CRM_A, "64b0000000000000000000ff", 404],
+    ["zero", body(b, 0, key("v7")), CRM_A, b.id, 400],
+    ["fractional cents", body(b, 10.5, key("v8")), CRM_A, b.id, 400],
+    ["above the limit", body(b, 100001, key("v9")), CRM_A, b.id, 400],
+    ["euros in amount", { ...body(b, undefined, key("v10")), amount: 10 }, CRM_A, b.id, 400],
+    ["no permission", body(b, 1000, key("v11")), NO_CREATE_A, b.id, 403],
+    ["portal member", body(b, 1000, key("v12")), PORTAL_A, b.id, 403],
+  ];
+  for (const [label, payload, auth, batchId, status] of cases) {
+    const r = await post(batchId, payload, auth);
+    assert.equal(r.status, status, `${label}: ${r.text}`);
+  }
+  assert.deepEqual(await financialCounts(), before);
+});
+
+for (const status of ["queued", "processing", "processing_in_progress", "processed", "Processed"]) {
+  test(`a batch that is ${status}: 409 BATCH_NOT_PENDING, nothing added, the key retired (definitive for the CRM)`, { skip }, async () => {
+    const b = await newBatch();
+    await BatchDetail.updateOne({ _id: b.id, tenantId: TA }, { $set: { batchStatus: status } });
+    const r = await post(b.id, body(b, 1100, key(`np-${status}`)));
+    assert.deepEqual([r.status, r.code, r.keyOutcome?.applied, r.keyOutcome?.released], [409, "BATCH_NOT_PENDING", false, true], r.text);
+    assert.equal((await entries(b)).length, 0);
+    const again = await post(b.id, body(b, 1100, key(`np-${status}`)));
+    assert.deepEqual([again.status, again.keyOutcome?.released], [409, true], again.text);
+    assert.equal((await entries(b)).length, 0);
+  });
+}
+
+test("pending in another case or spacing, or a batch stored without a status, still takes a payment", { skip }, async () => {
+  for (const [n, update] of [[1, { $set: { batchStatus: " Pending " } }], [2, { $unset: { batchStatus: 1 } }]]) {
+    const b = await newBatch();
+    await BatchDetail.collection.updateOne({ _id: new mongoose.Types.ObjectId(b.id) }, update);
+    const r = await post(b.id, body(b, 1200, key(`pend-${n}`)));
+    assert.equal(r.status, 200, r.text);
+    assert.equal((await entries(b)).length, 1);
+  }
+});
+
+test("a payment added while pending, retried after the batch was queued: replayed (200), not refused, not added twice", { skip }, async () => {
+  const b = await newBatch();
+  assert.equal((await post(b.id, body(b, 1300, key("queued-retry")))).status, 200);
+  await BatchDetail.updateOne({ _id: b.id, tenantId: TA }, { $set: { batchStatus: "queued" } });
+  const r = await post(b.id, body(b, 1300, key("queued-retry")));
+  assert.deepEqual([r.status, r.replayed], [200, true], r.text);
+  assert.equal((await entries(b)).length, 1);
 });
