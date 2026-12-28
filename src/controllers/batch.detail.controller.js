@@ -89,8 +89,46 @@ function batchCreateFingerprint(fields, fileBuffer) {
     .digest("hex");
 }
 
-/** A repeat of a key this tenant already used: the same batch (200, replayed) or 409. */
-async function respondToRepeatedBatchKey(res, existing, fingerprint, tenantId) {
+// An import still marked "importing" after this long is taken to have stopped (service restart or
+// crash during the import); a repeat of the creating request may then run it again.
+export const BATCH_IMPORT_STALE_MS = 10 * 60 * 1000;
+
+/**
+ * Import the uploaded file into the batch and record the outcome on it. The import replaces the
+ * batch's payments and exceptions as a whole (never appends), so running it again with the same file
+ * cannot duplicate imported records. true when it completed.
+ */
+async function importBatchFile(batchId, tenantId, buffer, req) {
+  try {
+    const doc = await BatchDetail.findOne({ _id: batchId, tenantId });
+    await batchPaymentProcess.processBatchDetailWithBuffer(doc, buffer, tenantId, req);
+    await BatchDetail.updateOne({ _id: batchId, tenantId }, { $set: { fileImportStatus: "completed" } });
+    return true;
+  } catch (err) {
+    logger.error({ err: err.message }, "[BatchDetail] file processing error");
+    await BatchDetail.updateOne({ _id: batchId, tenantId }, { $set: { fileImportStatus: "failed" } }).catch(() => {});
+    return false;
+  }
+}
+
+async function replayedBatch(res, batchId, tenantId, message, extra = {}) {
+  const saved = await BatchDetail.findOne({ _id: batchId, tenantId }).lean();
+  const createdByName = await resolveCreatedByName(saved.createdBy, tenantId);
+  return res.status(200).json({
+    message,
+    replayed: true,
+    ...extra,
+    data: enrichBatchWithDownloadUrl({ ...saved, createdBy: createdByName }),
+  });
+}
+
+/**
+ * A repeat of a key this tenant already used. Same request: the same batch (200, replayed) - but
+ * only once its file import has completed; an import still running is 503
+ * BATCH_IMPORT_IN_PROGRESS, and a failed or stopped one is run again with this request's file
+ * (the same file: the fingerprint includes its content) and reported as it ends. Other details: 409.
+ */
+async function respondToRepeatedBatchKey(res, existing, fingerprint, tenantId, req) {
   if (existing.isDeleted || existing.idempotencyFingerprint !== fingerprint) {
     return res.status(409).json({
       success: false,
@@ -100,12 +138,61 @@ async function respondToRepeatedBatchKey(res, existing, fingerprint, tenantId) {
         : "This idempotency key was already used to create a batch with different details; nothing was created.",
     });
   }
-  const createdByName = await resolveCreatedByName(existing.createdBy, tenantId);
-  return res.status(200).json({
-    message: "Batch was already created (same idempotency key); not created again.",
-    replayed: true,
-    data: enrichBatchWithDownloadUrl({ ...existing, createdBy: createdByName }),
-  });
+  const status = existing.fileImportStatus;
+  if (!status || status === "completed") {
+    return replayedBatch(res, existing._id, tenantId, "Batch was already created (same idempotency key); not created again.");
+  }
+  const startedAt = existing.fileImportStartedAt ? new Date(existing.fileImportStartedAt).getTime() : 0;
+  const running = status === "importing" && Date.now() - startedAt < BATCH_IMPORT_STALE_MS;
+  if (running) {
+    return res.status(503).json({
+      success: false,
+      code: "BATCH_IMPORT_IN_PROGRESS",
+      message: "This batch was created and its file is still being imported. Nothing new was created; try again shortly.",
+    });
+  }
+  if (existing.batchStatus !== "pending" || !req.file?.buffer) {
+    return res.status(409).json({
+      success: false,
+      code: "BATCH_IMPORT_INCOMPLETE",
+      message: "This batch was created, but its file import did not complete and the batch can no longer be re-imported here. Nothing was created; open the batch from the list.",
+    });
+  }
+  // claim the re-run: only one request moves the batch from this state back to "importing"
+  const claimed = await BatchDetail.findOneAndUpdate(
+    {
+      _id: existing._id,
+      tenantId,
+      isDeleted: false,
+      batchStatus: "pending",
+      fileImportStatus: status,
+      fileImportStartedAt: existing.fileImportStartedAt ?? null,
+    },
+    { $set: { fileImportStatus: "importing", fileImportStartedAt: new Date() } },
+    { new: true },
+  ).lean();
+  if (!claimed) {
+    return res.status(503).json({
+      success: false,
+      code: "BATCH_IMPORT_IN_PROGRESS",
+      message: "This batch was created and its file is still being imported. Nothing new was created; try again shortly.",
+    });
+  }
+  const ok = await importBatchFile(existing._id, tenantId, req.file.buffer, req);
+  if (!ok) {
+    return res.status(502).json({
+      success: false,
+      code: "BATCH_IMPORT_FAILED",
+      message: "This batch was created earlier, but its file could not be imported. No second batch was created; try again later or open the batch from the list.",
+    });
+  }
+  return replayedBatch(
+    res,
+    existing._id,
+    tenantId,
+    "Batch was already created (same idempotency key); its file import has now been completed.",
+    { fileImportResumed: true },
+  );
 }
 
 export async function createBatchDetail(req, res) {
@@ -204,7 +291,7 @@ export async function createBatchDetail(req, res) {
     );
     const earlier = await BatchDetail.findOne({ tenantId, idempotencyKey }).lean();
     if (earlier) {
-      return respondToRepeatedBatchKey(res, earlier, idempotencyFingerprint, tenantId);
+      return respondToRepeatedBatchKey(res, earlier, idempotencyFingerprint, tenantId, req);
     }
 
     let fileBlobPath = null;
@@ -248,6 +335,9 @@ export async function createBatchDetail(req, res) {
         fileName,
         fileContentType,
         createdBy,
+        ...(req.file && req.file.buffer
+          ? { fileImportStatus: "importing", fileImportStartedAt: new Date() }
+          : {}),
       });
     } catch (err) {
       // A concurrent request with the same key created the batch first: the unique
@@ -257,24 +347,14 @@ export async function createBatchDetail(req, res) {
           logger.warn({ fileBlobPath }, "[BatchDetail] duplicate create refused; uploaded file left unused");
         }
         const winner = await BatchDetail.findOne({ tenantId, idempotencyKey }).lean();
-        if (winner) return respondToRepeatedBatchKey(res, winner, idempotencyFingerprint, tenantId);
+        if (winner) return respondToRepeatedBatchKey(res, winner, idempotencyFingerprint, tenantId, req);
       }
       throw err;
     }
 
     if (req.file && req.file.buffer) {
-      try {
-        await batchPaymentProcess.processBatchDetailWithBuffer(
-          batch,
-          req.file.buffer,
-          tenantId,
-          req,
-        );
-      } catch (err) {
-        logger.error(
-          { err: err.message },
-          "[BatchDetail] file processing error"
-        );
+      const imported = await importBatchFile(batch._id, tenantId, req.file.buffer, req);
+      if (!imported) {
         const saved = await BatchDetail.findOne({
           _id: batch._id,
           tenantId,

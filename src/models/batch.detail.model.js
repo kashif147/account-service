@@ -169,6 +169,15 @@ const BatchDetailSchema = new mongoose.Schema(
     // through the partial index below; batches created before the fix carry neither.
     idempotencyKey: { type: String, default: undefined },
     idempotencyFingerprint: { type: String, default: undefined },
+    // File import of a batch created with a file (P0 fix, 2026-12-28): "importing" from creation
+    // until the import ends ("completed" / "failed"). A repeat of the creating request reports
+    // success only for "completed" (see createBatchDetail). Batches without a file carry neither.
+    fileImportStatus: {
+      type: String,
+      enum: ["importing", "completed", "failed"],
+      default: undefined,
+    },
+    fileImportStartedAt: { type: Date, default: undefined },
   },
   {
     timestamps: true,

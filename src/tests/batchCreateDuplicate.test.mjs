@@ -90,6 +90,11 @@ const mongoose = (await import("mongoose")).default;
 const { connectDB } = await import("../config/db.js");
 const { default: BatchDetail } = await import("../models/batch.detail.model.js");
 const XLSX = (await import("xlsx")).default;
+const { default: GL } = await import("../models/glTransaction.model.js");
+const { default: MaterializedBalance } = await import("../models/materializedBalance.model.js");
+const journal = await import("../controllers/journal.controller.js");
+const { ensureTenantChartOfAccounts } = await import("../services/coaProvisioning.service.js");
+const { BATCH_IMPORT_STALE_MS } = await import("../controllers/batch.detail.controller.js");
 const { default: app } = await import("../app.js");
 const appServer = app.listen(0, "127.0.0.1");
 await new Promise((r) => appServer.once("listening", r));
@@ -128,7 +133,7 @@ async function create(f, { file = null, auth = CRM_A, route = "/api/batch-detail
   const text = await res.text();
   let json = null;
   try { json = JSON.parse(text); } catch { json = null; }
-  return { status: res.status, code: json?.code ?? null, replayed: json?.replayed, id: json?.data?._id ?? null, data: json?.data, text };
+  return { status: res.status, code: json?.code ?? null, replayed: json?.replayed, resumed: json?.fileImportResumed ?? false, message: json?.message, id: json?.data?._id ?? null, data: json?.data, text };
 }
 const count = (tenantId = TA, extra = {}) => BatchDetail.countDocuments({ tenantId, ...extra });
 const key = (n) => `batch-key-${n}-0000-0000`;
@@ -138,6 +143,9 @@ test.before(async () => {
   for (let i = 0; i < 50; i += 1) {
     try { await connectDB(localDb, { autoIndex: false }); break; } catch { await new Promise((r) => setTimeout(r, 200)); }
   }
+  await GL.syncIndexes();
+  await MaterializedBalance.syncIndexes();
+  await ensureTenantChartOfAccounts(TA);
 });
 
 test("connectDB creates the partial unique {tenantId, idempotencyKey} index on batchdetails", { skip }, async () => {
@@ -272,4 +280,106 @@ test("batches created before the fix (no key) are unaffected by the index", { sk
     await BatchDetail.create({ tenantId: TA, type: "deduction", batchDate: new Date("2026-01-01"), paymentDate: new Date("2026-01-01"), referenceNumber: "BR-LEGACY-ROW", createdBy: "staff-1" });
   }
   assert.equal(await count(TA, { referenceNumber: "BR-LEGACY-ROW" }), 2);
+});
+
+// ---- file import state (owner condition, 2026-12-28): a repeat reports success only for a batch
+// whose file import completed; a failed or stopped import is run again (it replaces the batch's
+// rows, never appends), a running one is 503 BATCH_IMPORT_IN_PROGRESS.
+const oneRow = () => xlsxFile([[MEMBER, "Example", "Alex", "Alex Example", 15.15]]);
+const rowsOf = async (ref) => {
+  const b = await BatchDetail.findOne({ tenantId: TA, referenceNumber: ref }).lean();
+  return { payments: (b.batchPayments || []).length, exceptions: (b.batchExceptions || []).length, status: b.fileImportStatus, b };
+};
+
+test("a failed import is never replayed as success: 502 while it still fails, then the retry completes it once", { skip }, async () => {
+  const f = fields({ referenceNumber: "BR-IMPFAIL", idempotencyKey: key("impfail") });
+  profileDown = true;
+  try {
+    const r1 = await create(f, { file: oneRow() });
+    assert.equal(r1.status, 201, r1.text);
+    assert.match(r1.message, /File processing failed/);
+    assert.equal((await rowsOf("BR-IMPFAIL")).status, "failed");
+    const r2 = await create(f, { file: oneRow() });
+    assert.deepEqual([r2.status, r2.code], [502, "BATCH_IMPORT_FAILED"], r2.text);
+    assert.equal((await rowsOf("BR-IMPFAIL")).status, "failed");
+  } finally {
+    profileDown = false;
+  }
+  const r3 = await create(f, { file: oneRow() });
+  assert.deepEqual([r3.status, r3.replayed, r3.resumed], [200, true, true], r3.text);
+  const r4 = await create(f, { file: oneRow() });
+  assert.deepEqual([r4.status, r4.replayed, r4.resumed], [200, true, false], r4.text);
+  const after = await rowsOf("BR-IMPFAIL");
+  assert.deepEqual([after.status, after.payments + after.exceptions], ["completed", 1]);
+  assert.equal(await count(TA, { referenceNumber: "BR-IMPFAIL" }), 1);
+});
+
+test("an import still running: 503 BATCH_IMPORT_IN_PROGRESS, nothing new created or imported", { skip }, async () => {
+  const f = fields({ referenceNumber: "BR-RUNNING", idempotencyKey: key("running") });
+  const r1 = await create(f, { file: oneRow() });
+  assert.equal(r1.status, 201, r1.text);
+  await BatchDetail.updateOne({ _id: r1.id, tenantId: TA }, { $set: { fileImportStatus: "importing", fileImportStartedAt: new Date(), batchPayments: [], batchExceptions: [] } });
+  const r2 = await create(f, { file: oneRow() });
+  assert.deepEqual([r2.status, r2.code], [503, "BATCH_IMPORT_IN_PROGRESS"], r2.text);
+  const st = await rowsOf("BR-RUNNING");
+  assert.deepEqual([st.payments + st.exceptions, await count(TA, { referenceNumber: "BR-RUNNING" })], [0, 1]);
+});
+
+test("an import stopped by a restart (stale 'importing'): the retry completes it once", { skip }, async () => {
+  const f = fields({ referenceNumber: "BR-STOPPED", idempotencyKey: key("stopped") });
+  const r1 = await create(f, { file: oneRow() });
+  await BatchDetail.updateOne(
+    { _id: r1.id, tenantId: TA },
+    { $set: { fileImportStatus: "importing", fileImportStartedAt: new Date(Date.now() - BATCH_IMPORT_STALE_MS - 1000), batchPayments: [], batchExceptions: [] } },
+  );
+  await mongoose.disconnect();
+  await connectDB(localDb, { autoIndex: false });
+  const r2 = await create(f, { file: oneRow() });
+  assert.deepEqual([r2.status, r2.replayed, r2.resumed, r2.id], [200, true, true, r1.id], r2.text);
+  const st = await rowsOf("BR-STOPPED");
+  assert.deepEqual([st.status, st.payments + st.exceptions], ["completed", 1]);
+});
+
+test("concurrent retries of a failed import: one re-run, the rest wait; one batch, rows imported once", { skip }, async () => {
+  const f = fields({ referenceNumber: "BR-IMPCONC", idempotencyKey: key("impconc") });
+  const r1 = await create(f, { file: oneRow() });
+  await BatchDetail.updateOne({ _id: r1.id, tenantId: TA }, { $set: { fileImportStatus: "failed", batchPayments: [], batchExceptions: [] } });
+  const rs = await Promise.all(Array.from({ length: 6 }, () => create(f, { file: oneRow() })));
+  assert.ok(rs.every((r) => r.status === 200 || (r.status === 503 && r.code === "BATCH_IMPORT_IN_PROGRESS")), rs.map((r) => r.text).join("\n"));
+  assert.equal(rs.filter((r) => r.resumed).length, 1);
+  const st = await rowsOf("BR-IMPCONC");
+  assert.deepEqual([st.status, st.payments + st.exceptions, await count(TA, { referenceNumber: "BR-IMPCONC" })], ["completed", 1, 1]);
+});
+
+test("a failed import on a batch that is no longer pending: 409 BATCH_IMPORT_INCOMPLETE, nothing imported", { skip }, async () => {
+  const f = fields({ referenceNumber: "BR-NOTPEND", idempotencyKey: key("notpend") });
+  const r1 = await create(f, { file: oneRow() });
+  await BatchDetail.updateOne({ _id: r1.id, tenantId: TA }, { $set: { fileImportStatus: "failed", batchStatus: "processed", batchPayments: [], batchExceptions: [] } });
+  const r2 = await create(f, { file: oneRow() });
+  assert.deepEqual([r2.status, r2.code], [409, "BATCH_IMPORT_INCOMPLETE"], r2.text);
+  const st = await rowsOf("BR-NOTPEND");
+  assert.equal(st.payments + st.exceptions, 0);
+});
+
+test("retries and a resumed import, then batch processing: ledger and member balance posted once", { skip }, async () => {
+  const f = fields({ referenceNumber: "BR-LEDGER", idempotencyKey: key("ledger") });
+  profileDown = true;
+  try {
+    await create(f, { file: oneRow() });
+  } finally {
+    profileDown = false;
+  }
+  await Promise.all([create(f, { file: oneRow() }), create(f, { file: oneRow() })]);
+  await create(f, { file: oneRow() });
+  const { b, payments } = await rowsOf("BR-LEDGER");
+  assert.equal(payments, 1, JSON.stringify(b));
+  const credit = async () => (await MaterializedBalance.find({ tenantId: TA, memberId: MEMBER, accountCode: "2020" }).lean()).reduce((sum, x) => sum + x.amount, 0);
+  const before = await credit();
+  const out = await journal.runProcessBatchPayments(new Date("2026-03-06"), b.batchPayments, "deduction", { tenantId: TA, userId: "staff-1" });
+  assert.equal(out.failed, 0, JSON.stringify(out.errors));
+  const txns = await GL.find({ tenantId: TA, _id: { $in: out.results.map((x) => x.id) } }).lean();
+  const lines = txns.flatMap((t) => t.entries);
+  const sum = (dc) => lines.filter((l) => l.dc === dc).reduce((acc, l) => acc + l.amount, 0);
+  assert.deepEqual([txns.length, sum("D"), sum("C"), (await credit()) - before], [1, 1515, 1515, -1515]);
+  assert.equal(await count(TA, { referenceNumber: "BR-LEDGER" }), 1);
 });
