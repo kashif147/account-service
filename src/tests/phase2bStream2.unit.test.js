@@ -541,7 +541,7 @@ test("H12-D Tenant B cannot mutate Tenant A's batch via exclude/resolve/add-prof
     assert.equal(r2.statusCode, 404);
     const r3 = mkRes();
     await batchCtl.addPaymentToBatch(
-      batchReq(B, { body: { membershipNumber: "M1", memberName: "N", badgeReferenceNumber: "R", amount: 1 } }),
+      batchReq(B, { body: { membershipNumber: "M1", memberName: "N", badgeReferenceNumber: "R", amountCents: 1 } }),
       r3,
     );
     assert.equal(r3.statusCode, 404);

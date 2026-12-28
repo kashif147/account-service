@@ -1,19 +1,19 @@
-// Manual Payment Entry amount path (P0 release blocker, 2026-12-28): the amount a CRM user types,
-// through POST /batch-details/add-profile/:id (addPaymentToBatch), the stored batch payment and
-// runProcessBatchPayments, to the GL journal, against a REAL throwaway mongod (temp dbpath, random
-// localhost port) and a stub profile-service on 127.0.0.1. Fictional tenant, member and batches; no
-// credentials, no broker.
+// Manual Payment Entry amount path (P0 fix, 2026-12-28): the amount a CRM user types, through
+// POST /batch-details/add-profile/:id (addPaymentToBatch), the stored batch payment and
+// runProcessBatchPayments, to the GL journal and the member's materialized balance, against a REAL
+// throwaway mongod (temp dbpath, random localhost port) and a stub profile-service on 127.0.0.1.
+// Fictional tenant, member and batches; no credentials, no broker.
 //
 //   npm run test:node -- src/tests/manualPaymentAmountPath.test.mjs
 //
 // Skips (does not fail) when no mongod is on PATH.
 //
-// Monetary units today: the file import reads euros from the sheet and stores / posts cents
-// (correct); addPaymentToBatch takes `amount` in EUROS and stores Math.round(amount * 100) cents;
-// the CRM drawer (ManualPaymentEntryDrawer, pinned in the CRM's manualPaymentAmount.contract test)
-// sends CENTS (`parseFloat(total) * 100`), so its entries are stored and posted 100 times too large.
-// The "CRM drawer body" tests are `todo` until the contract fix: they assert the correct ledger
-// value and report the defect without failing the run; the fix turns them into normal tests.
+// Monetary-unit contract: add-profile takes `amountCents`, a JSON number that is a positive whole
+// number of cents; the old `amount` field (whose unit was ambiguous: the CRM drawer sent cents, the
+// handler read euros, so entries posted 100 times too large) is refused with 400 and nothing is
+// stored; an entry above EUR 1,000.00 (100000 cents) is refused too. The file import reads euros
+// from the sheet and stores / posts cents (unchanged; the limit applies to manual entries only). The CRM
+// drawer's request body is pinned in the CRM's manualPaymentAmount.contract test.
 import test from "node:test";
 import assert from "node:assert";
 import fs from "node:fs";
@@ -77,21 +77,22 @@ const skip = localDb ? false : "no mongod on PATH";
 const mongoose = (await import("mongoose")).default;
 const { default: GL } = await import("../models/glTransaction.model.js");
 const { default: BatchDetail } = await import("../models/batch.detail.model.js");
+const { default: MaterializedBalance } = await import("../models/materializedBalance.model.js");
 const journal = await import("../controllers/journal.controller.js");
 const batchCtl = await import("../controllers/batch.detail.controller.js");
 const batchSvc = await import("../services/batch.payment.process.service.js");
 const { ensureTenantChartOfAccounts } = await import("../services/coaProvisioning.service.js");
 const XLSX = (await import("xlsx")).default;
 
-// [typed in the drawer, the euro total, the body `amount` the CRM drawer sends today, expected cents]
+// [typed in the drawer, the euro text in a file, amountCents the CRM sends, the drawer's old body amount]
 const CASES = [
   ["€0.01", "0.01", 1, 1],
   ["€1.00", "1.00", 100, 100],
   ["€10.10", "10.10", 1010, 1010],
   ["€15.15", "15.15", 1515, 1515],
   ["€100.00", "100.00", 10000, 10000],
-  // Arrears 5.05 + Current 10.10: the drawer's float total times 100
-  ["€5.05 + €10.10", "15.15", 1514.9999999999998, 1515],
+  // Arrears 5.05 + Current 10.10: the old drawer summed floats, then multiplied by 100
+  ["€5.05 + €10.10", "15.15", 1515, 1514.9999999999998],
 ];
 
 function reqFor(extra = {}) {
@@ -132,25 +133,41 @@ const newBatch = (referenceNumber) =>
   });
 const storedCents = (pay) => pay.valueForPeriodSelected ?? pay.fileRow?.valueForPeriodSelected;
 // post the batch's payments and return the journal's debit (clearing 1230) and credit totals
+const memberCredit = async () =>
+  (await MaterializedBalance.find({ tenantId: TENANT, memberId: MEMBER, accountCode: "2020" }).lean()).reduce((a, b) => a + b.amount, 0);
 async function post(batchPayments) {
+  const before = await memberCredit();
   const out = await journal.runProcessBatchPayments(new Date(`${year}-03-02`), batchPayments, "deduction", { tenantId: TENANT, userId: "staff-1" });
   assert.equal(out.failed, 0, JSON.stringify(out.errors));
   const txns = await GL.find({ tenantId: TENANT, _id: { $in: out.results.map((r) => r.id) } }).lean();
   const entries = txns.flatMap((t) => t.entries);
   const sum = (dc) => entries.filter((e) => e.dc === dc).reduce((a, e) => a + e.amount, 0);
-  return { debit: sum("D"), credit: sum("C"), debitCodes: [...new Set(entries.filter((e) => e.dc === "D").map((e) => e.accountCode))] };
+  return { debit: sum("D"), credit: sum("C"), balanceDelta: (await memberCredit()) - before, debitCodes: [...new Set(entries.filter((e) => e.dc === "D").map((e) => e.accountCode))] };
 }
-async function manualEntry(amount) {
+const glCount = () => GL.countDocuments({ tenantId: TENANT });
+async function addProfile(amountFields) {
   const ref = `BR-M${++seq}`;
   const batch = await newBatch(ref);
   const r = await callController(
     batchCtl.addPaymentToBatch,
-    reqFor({ params: { batchDetailId: String(batch._id) }, body: { membershipNumber: MEMBER, memberName: "Alex Example", badgeReferenceNumber: ref, amount } }),
+    reqFor({ params: { batchDetailId: String(batch._id) }, body: { membershipNumber: MEMBER, memberName: "Alex Example", badgeReferenceNumber: ref, ...amountFields } }),
   );
-  assert.equal(r.status, 200, JSON.stringify(r.body));
   const saved = await BatchDetail.findOne({ _id: batch._id, tenantId: TENANT }).lean();
+  return { r, saved };
+}
+async function manualEntry(amountFields) {
+  const { r, saved } = await addProfile(amountFields);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
   assert.equal(saved.batchPayments.length, 1);
   return { stored: storedCents(saved.batchPayments[0]), ...(await post(saved.batchPayments)) };
+}
+async function assertRefused(amountFields, code) {
+  const gl = await glCount();
+  const { r, saved } = await addProfile(amountFields);
+  assert.equal(r.status, 400, JSON.stringify(r.body));
+  assert.equal(r.body.code, code);
+  assert.equal(saved.batchPayments.length, 0, "nothing stored");
+  assert.equal(await glCount(), gl, "nothing posted");
 }
 
 test.before(async () => {
@@ -175,7 +192,7 @@ test.after(async () => {
   if (mongodDir) fs.rmSync(mongodDir, { recursive: true, force: true });
 });
 
-for (const [label, euros, , cents] of CASES.slice(0, 5)) {
+for (const [label, euros, cents] of CASES.slice(0, 5)) {
   test(`file import ${label}: stored and posted as ${cents} cents`, { skip }, async () => {
     const ref = `BR-F${++seq}`;
     const batch = await newBatch(ref);
@@ -188,24 +205,53 @@ for (const [label, euros, , cents] of CASES.slice(0, 5)) {
     assert.equal(saved.batchPayments.length, 1);
     assert.equal(storedCents(saved.batchPayments[0]), cents);
     const p = await post(saved.batchPayments);
-    assert.deepEqual([p.debit, p.credit, p.debitCodes], [cents, cents, ["1230"]]);
+    assert.deepEqual([p.debit, p.credit, p.balanceDelta, p.debitCodes], [cents, cents, -cents, ["1230"]]);
   });
 }
 
-for (const [label, euros, , cents] of CASES) {
-  test(`API amount in euros (the backend's contract today) ${label}: stored and posted as ${cents} cents`, { skip }, async () => {
-    const p = await manualEntry(euros);
-    assert.deepEqual([p.stored, p.debit, p.credit, p.debitCodes], [cents, cents, cents, ["1230"]]);
+for (const [label, , cents] of CASES) {
+  test(`CRM body amountCents ${cents} (${label}): stored, posted and credited as ${cents} cents`, { skip }, async () => {
+    const p = await manualEntry({ amountCents: cents });
+    assert.deepEqual([p.stored, p.debit, p.credit, p.balanceDelta, p.debitCodes], [cents, cents, cents, -cents, ["1230"]]);
   });
 }
 
-for (const [label, , sent, cents] of CASES) {
-  test(
-    `CRM drawer body today (amount ${sent}) ${label}: must post ${cents} cents`,
-    { skip, todo: skip ? undefined : "P0: the drawer sends cents, the API reads euros (stored and posted 100 times too large)" },
-    async () => {
-      const p = await manualEntry(sent);
-      assert.deepEqual([p.stored, p.debit, p.credit], [cents, cents, cents]);
-    },
-  );
+for (const [label, euros, , oldBody] of CASES) {
+  test(`old CRM body amount ${oldBody} (${label}): refused, nothing stored or posted`, { skip }, async () => {
+    await assertRefused({ amount: oldBody }, "AMOUNT_UNIT_AMBIGUOUS");
+  });
+  test(`amount in euros "${euros}" (${label}): refused, never guessed`, { skip }, async () => {
+    await assertRefused({ amount: euros }, "AMOUNT_UNIT_AMBIGUOUS");
+  });
+}
+
+test("amountCents at the EUR 1,000.00 limit (100000): stored, posted and credited", { skip }, async () => {
+  const p = await manualEntry({ amountCents: 100000 });
+  assert.deepEqual([p.stored, p.debit, p.credit, p.balanceDelta], [100000, 100000, 100000, -100000]);
+});
+
+for (const cents of [100001, 1000000]) {
+  test(`amountCents ${cents} above the EUR 1,000.00 limit: refused, nothing stored or posted`, { skip }, async () => {
+    await assertRefused({ amountCents: cents }, "AMOUNT_ABOVE_LIMIT");
+  });
+}
+
+test("amount and amountCents together: refused", { skip }, async () => {
+  await assertRefused({ amount: 15.15, amountCents: 1515 }, "AMOUNT_UNIT_AMBIGUOUS");
+});
+
+for (const [what, value] of [
+  ["missing", undefined],
+  ["null", null],
+  ["zero", 0],
+  ["negative", -1515],
+  ["fractional cents", 1514.9999999999998],
+  ["euros as a decimal", 15.15],
+  ["a numeric string", "1515"],
+  ["beyond the safe integer range", 2 ** 53],
+  ["NaN-like string", "abc"],
+]) {
+  test(`amountCents ${what}: refused, nothing stored or posted`, { skip }, async () => {
+    await assertRefused(value === undefined ? {} : { amountCents: value }, "INVALID_AMOUNT_CENTS");
+  });
 }
