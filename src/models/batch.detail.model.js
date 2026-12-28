@@ -164,6 +164,20 @@ const BatchDetailSchema = new mongoose.Schema(
       default: false,
       index: true,
     },
+    // Duplicate protection for batch creation (P0 fix, 2026-12-28): the creating request's
+    // idempotency key and a hash of what it asked for (see createBatchDetail). Unique per tenant
+    // through the partial index below; batches created before the fix carry neither.
+    idempotencyKey: { type: String, default: undefined },
+    idempotencyFingerprint: { type: String, default: undefined },
+    // File import of a batch created with a file (P0 fix, 2026-12-28): "importing" from creation
+    // until the import ends ("completed" / "failed"). A repeat of the creating request reports
+    // success only for "completed" (see createBatchDetail). Batches without a file carry neither.
+    fileImportStatus: {
+      type: String,
+      enum: ["importing", "completed", "failed"],
+      default: undefined,
+    },
+    fileImportStartedAt: { type: Date, default: undefined },
   },
   {
     timestamps: true,
@@ -174,4 +188,43 @@ const BatchDetailSchema = new mongoose.Schema(
 BatchDetailSchema.index({ tenantId: 1, isDeleted: 1 });
 BatchDetailSchema.index({ type: 1, batchDate: -1 });
 
-export default mongoose.model("BatchDetail", BatchDetailSchema);
+export const BATCH_IDEMPOTENCY_INDEX = {
+  key: { tenantId: 1, idempotencyKey: 1 },
+  options: {
+    name: "tenant_idempotencyKey_unique",
+    unique: true,
+    partialFilterExpression: { idempotencyKey: { $type: "string" } },
+  },
+};
+BatchDetailSchema.index(BATCH_IDEMPOTENCY_INDEX.key, BATCH_IDEMPOTENCY_INDEX.options);
+
+const BatchDetail = mongoose.model("BatchDetail", BatchDetailSchema);
+export default BatchDetail;
+
+// Fail-closed readiness, as for idempotencyRecords: the partial unique index IS the duplicate
+// check for batch creation, and autoIndex is off in production, so createBatchDetail refuses (503)
+// until ensureBatchIdempotencyIndex() has created it and confirmed it from the server's index list.
+let batchIndexReady = false;
+let batchIndexPending = null;
+export function isBatchIdempotencyIndexReady() {
+  return batchIndexReady;
+}
+export async function ensureBatchIdempotencyIndex() {
+  if (batchIndexReady) return true;
+  if (!batchIndexPending) {
+    batchIndexPending = (async () => {
+      await BatchDetail.collection.createIndex(BATCH_IDEMPOTENCY_INDEX.key, BATCH_IDEMPOTENCY_INDEX.options);
+      const idx = await BatchDetail.collection.indexes();
+      batchIndexReady = idx.some(
+        (i) =>
+          i.unique === true &&
+          JSON.stringify(i.key) === JSON.stringify(BATCH_IDEMPOTENCY_INDEX.key) &&
+          i.partialFilterExpression?.idempotencyKey?.$type === "string",
+      );
+      return batchIndexReady;
+    })().finally(() => {
+      batchIndexPending = null;
+    });
+  }
+  return batchIndexPending;
+}

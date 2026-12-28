@@ -32,3 +32,34 @@ confirmed (`ensureIdempotencyIndexes()`, also retried on demand) it returns 503
 `IDEMPOTENCY_STORE_UNAVAILABLE` before claiming or writing anything. Matrix:
 `src/tests/manualPaymentDuplicate.test.mjs` and `manualPaymentIdempotencyGate.test.mjs` (real router,
 throwaway mongod).
+
+## Batch creation (Create Batch Payment, P0 fix 2026-12-28)
+
+`POST /batch-details` and the legacy `/api/create-batch` (same `createBatchDetail` handler, multipart)
+require `idempotencyKey` as a multipart **body** field (never read from the query string; 400
+`IDEMPOTENCY_KEY_REQUIRED` otherwise). The batch itself stores the key and
+`idempotencyFingerprint` (sha256 of the resolved fields and the uploaded file's content);
+`batchdetails` has a partial unique index `{tenantId, idempotencyKey}` for string keys
+(`tenant_idempotencyKey_unique`), so batches created before the fix are unaffected. It is created
+explicitly in `config/db.js` and the handler answers 503 `IDEMPOTENCY_STORE_UNAVAILABLE` until it is
+confirmed. The key is checked before any side effect (Azure blob upload, create): a repeat with the
+same request returns the existing batch (200, `replayed: true`) without importing the file again; the
+same key with any other field, file or no file, or a deleted batch's key, is 409
+`IDEMPOTENCY_KEY_REUSED`; a concurrent duplicate loses on the unique index and is answered as a
+repeat (its uploaded blob, if any, is left unused and logged). A batch created with a file carries
+`fileImportStatus` ("importing" until the import ends, then "completed" / "failed") and
+`fileImportStartedAt`. A repeat reports success (200 replayed) only when there is no file or the
+import completed. A running import (under `BATCH_IMPORT_STALE_MS`, 10 min) is 503
+`BATCH_IMPORT_IN_PROGRESS`; a failed or stopped (stale) one is claimed by one conditional update and
+run again with the repeat's file (the same file: the fingerprint includes it), reported as 200 with
+`fileImportResumed: true` or 502 `BATCH_IMPORT_FAILED`; a batch no longer pending is 409
+`BATCH_IMPORT_INCOMPLETE`, as is one holding a Manual Payment Entry payment (an entry with an
+`idempotencyKey`, checked in the claim's filter): a re-run never replaces those. Conversely
+`add-profile` does not push onto a batch whose import is running (503 `BATCH_IMPORT_IN_PROGRESS`;
+an import stopped longer than `BATCH_IMPORT_STALE_MS` no longer blocks it). The blob re-import
+`processBatchDetail` in `batch.payment.process.service.js` has no caller and does not set the
+status. The import replaces the batch's payments and exceptions as a whole, so a
+re-run cannot duplicate imported rows; ledger entries are only posted when the batch is processed.
+The first request's own answer for a failed import is unchanged (201 "Batch is created. File
+processing failed."). Matrix:
+`src/tests/batchCreateDuplicate.test.mjs` and `manualPaymentIdempotencyGate.test.mjs`.

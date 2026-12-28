@@ -1,5 +1,5 @@
-// Manual Payment Entry duplicate protection fails CLOSED until the unique idempotency index is
-// confirmed (P0 fix, 2026-12-28). Own file, so the module's readiness state starts fresh: the
+// Manual Payment Entry and Create Batch Payment duplicate protection fail CLOSED until their unique
+// indexes are confirmed (P0 fixes, 2026-12-28). Own file, so the module's readiness state starts fresh: the
 // database is connected WITHOUT connectDB and already holds two records with the same
 // (tenantId, scope, key), so the unique index cannot be built. Then add-profile must refuse (503,
 // nothing stored); once the conflict is gone the next request builds and confirms the index and is
@@ -155,4 +155,25 @@ test("index not confirmed: 503 IDEMPOTENCY_STORE_UNAVAILABLE, nothing stored; ac
   const idx = await IdempotencyRecord.collection.indexes();
   assert.ok(idx.some((i) => i.unique && JSON.stringify(i.key) === JSON.stringify({ tenantId: 1, scope: 1, key: 1 })));
   assert.equal((await entries(b)).length, 1);
+});
+
+test("batch creation: index not confirmed -> 503 IDEMPOTENCY_STORE_UNAVAILABLE, no batch; created once it is built", { skip }, async () => {
+  const dup = { tenantId: TA, type: "deduction", batchDate: new Date("2026-01-01"), paymentDate: new Date("2026-01-01"), referenceNumber: "BR-CONFLICT", idempotencyKey: "conflict-batch-key-1", createdBy: "staff-1", isDeleted: false };
+  await BatchDetail.collection.insertMany([{ ...dup }, { ...dup }]);
+  const send = async () => {
+    const fd = new FormData();
+    for (const [k, v] of Object.entries({ type: "deduction", batchDate: "2026-03-01", paymentDate: "2026-03-05", referenceNumber: "BR-GATE", workLocation: "Example Hospital", description: "Example", idempotencyKey: "gate-batch-key-0001" })) fd.append(k, v);
+    const r = await fetch(`http://127.0.0.1:${appServer.address().port}/api/batch-details`, { method: "POST", headers: { authorization: CRM_A }, body: fd });
+    const text = await r.text();
+    return { status: r.status, code: JSON.parse(text)?.code ?? null, text };
+  };
+  const r1 = await send();
+  assert.deepEqual([r1.status, r1.code], [503, "IDEMPOTENCY_STORE_UNAVAILABLE"], r1.text);
+  assert.equal(await BatchDetail.countDocuments({ tenantId: TA, referenceNumber: "BR-GATE" }), 0);
+  await BatchDetail.collection.deleteOne({ referenceNumber: "BR-CONFLICT" });
+  const r2 = await send();
+  assert.equal(r2.status, 201, r2.text);
+  const idx = await BatchDetail.collection.indexes();
+  assert.ok(idx.some((i) => i.unique && JSON.stringify(i.key) === JSON.stringify({ tenantId: 1, idempotencyKey: 1 })));
+  assert.equal(await BatchDetail.countDocuments({ tenantId: TA, referenceNumber: "BR-GATE" }), 1);
 });

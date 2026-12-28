@@ -63,6 +63,15 @@ export async function connectDB(
   } catch (e) {
     logger.warn({ err: e.message, collection: "idempotencyRecords" }, "Idempotency record index creation failed");
   }
+  // Batch creation's duplicate guard: partial unique {tenantId, idempotencyKey} on batchdetails.
+  // Until it is confirmed, POST /batch-details refuses (503).
+  try {
+    const { ensureBatchIdempotencyIndex } = await import("../models/batch.detail.model.js");
+    const ok = await ensureBatchIdempotencyIndex();
+    logger.info({ collection: "batchdetails", uniqueIndexConfirmed: ok }, "Batch idempotency index ensured");
+  } catch (e) {
+    logger.warn({ err: e.message, collection: "batchdetails" }, "Batch idempotency index creation failed");
+  }
   return mongoose.connection;
 }
 

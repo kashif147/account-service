@@ -630,6 +630,7 @@
                 { "key": "paymentDate", "value": "2026-04-15", "type": "text" },
                 { "key": "referenceNumber", "value": "BATCH-REF-001", "type": "text" },
                 { "key": "description", "value": "Sample batch", "type": "text" },
+                { "key": "idempotencyKey", "value": "{{$guid}}", "type": "text", "description": "Required: one per new batch; reuse it only to retry that same batch." },
                 { "key": "file", "type": "file", "src": "" }
               ]
             }
@@ -649,6 +650,7 @@
                 { "key": "paymentDate", "value": "2026-04-15", "type": "text" },
                 { "key": "referenceNumber", "value": "BATCH-REF-002", "type": "text" },
                 { "key": "description", "value": "Legacy create-batch path", "type": "text" },
+                { "key": "idempotencyKey", "value": "{{$guid}}", "type": "text", "description": "Required: one per new batch; reuse it only to retry that same batch." },
                 { "key": "file", "type": "file", "src": "" }
               ]
             }
