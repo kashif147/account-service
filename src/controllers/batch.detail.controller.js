@@ -1289,8 +1289,18 @@ export async function processBatchDetail(req, res) {
 
     const userId = req.user?.userId || req.user?.id || req.user?.sub || null;
 
+    // Queued at most once (P0, 2026-12-29): batch posting has no per-payment duplicate guard, so a
+    // second job on the same batch would post every payment again. The update is a compare-and-set on
+    // the status this request read: of concurrent requests only one queues, and a request whose read
+    // was overtaken (the batch was queued, claimed by the job or processed since) queues nothing.
     const queued = await BatchDetail.updateOne(
-      { _id: batchDetailId, tenantId, isDeleted: false, fileImportStatus: { $nin: INCOMPLETE_IMPORT } },
+      {
+        _id: batchDetailId,
+        tenantId,
+        isDeleted: false,
+        fileImportStatus: { $nin: INCOMPLETE_IMPORT },
+        batchStatus: batch.batchStatus ?? null,
+      },
       {
         $set: {
           batchStatus: "queued",
@@ -1305,6 +1315,20 @@ export async function processBatchDetail(req, res) {
       }
     );
     if (queued.matchedCount !== 1) {
+      const now = await BatchDetail.findOne({ _id: batchDetailId, tenantId, isDeleted: false })
+        .select("batchStatus fileImportStatus")
+        .lean();
+      if (!now) {
+        return res.status(404).json({ success: false, message: "Batch detail not found" });
+      }
+      if (!INCOMPLETE_IMPORT.includes(now.fileImportStatus)) {
+        return res.status(400).json({
+          success: false,
+          code: "BATCH_ALREADY_QUEUED",
+          message: "Batch is already queued/being processed",
+          batchStatus: now.batchStatus,
+        });
+      }
       return res.status(409).json({
         success: false,
         code: "BATCH_IMPORT_INCOMPLETE",
