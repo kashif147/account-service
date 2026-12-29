@@ -511,3 +511,37 @@ test("concurrent creation retries, Manual Payment entries and processing request
   assert.equal(out.failed, 0, JSON.stringify(out.errors));
   assert.equal(out.results.length, after.batchPayments.length);
 });
+
+// ---- a batch is queued for processing at most once (P0, 2026-12-29): posting has no per-payment
+// duplicate guard, so a second job would post every payment again
+test("concurrent process requests: exactly one queues (202), the others 400 BATCH_ALREADY_QUEUED", { skip }, async () => {
+  const r1 = await create(fields({ referenceNumber: "BR-QONCE", idempotencyKey: key("qonce") }), { file: oneRow() });
+  const rs = await Promise.all([1, 2, 3, 4, 5, 6].map(() => processBatch(r1.id)));
+  assert.equal(rs.filter((r) => r.status === 202).length, 1, JSON.stringify(rs));
+  assert.ok(rs.filter((r) => r.status !== 202).every((r) => r.status === 400), JSON.stringify(rs));
+  assert.equal((await BatchDetail.findOne({ _id: r1.id, tenantId: TA }).lean()).batchStatus, "queued");
+});
+
+test("a process request overtaken by the job (the batch was claimed after it was read) does not queue it again", { skip }, async () => {
+  const r1 = await create(fields({ referenceNumber: "BR-QOVERTAKEN", idempotencyKey: key("qovertaken") }), { file: oneRow() });
+  const original = BatchDetail.updateOne;
+  BatchDetail.updateOne = async function (filter, update, ...rest) {
+    if (update?.$set?.batchStatus === "queued") {
+      // the job claims the batch between this request's read and its queue update
+      await BatchDetail.collection.updateOne({ _id: new mongoose.Types.ObjectId(r1.id) }, { $set: { batchStatus: "processing_in_progress", processedTransactions: 1 } });
+    }
+    return original.call(this, filter, update, ...rest);
+  };
+  let p;
+  try { p = await processBatch(r1.id); } finally { BatchDetail.updateOne = original; }
+  assert.deepEqual([p.status, p.json?.code, p.json?.batchStatus], [400, "BATCH_ALREADY_QUEUED", "processing_in_progress"], JSON.stringify(p.json));
+  const after = await BatchDetail.findOne({ _id: r1.id, tenantId: TA }).lean();
+  assert.deepEqual([after.batchStatus, after.processedTransactions], ["processing_in_progress", 1]);
+});
+
+test("a batch whose processing failed can still be queued again (unchanged), once", { skip }, async () => {
+  const r1 = await create(fields({ referenceNumber: "BR-QFAILED", idempotencyKey: key("qfailed") }), { file: oneRow() });
+  await BatchDetail.updateOne({ _id: r1.id, tenantId: TA }, { $set: { batchStatus: "failed" } });
+  const rs = await Promise.all([1, 2, 3].map(() => processBatch(r1.id)));
+  assert.equal(rs.filter((r) => r.status === 202).length, 1, JSON.stringify(rs));
+});
