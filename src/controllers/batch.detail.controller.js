@@ -310,6 +310,46 @@ export async function createBatchDetail(req, res) {
     if (earlier) {
       return respondToRepeatedBatchKey(res, earlier, idempotencyFingerprint, tenantId, req);
     }
+    if (!confirmsPossibleDuplicate(keyBody)) {
+      const batchDay = new Date(batchDate);
+      const paymentDay = new Date(paymentDate);
+      const similar =
+        Number.isNaN(batchDay.getTime()) || Number.isNaN(paymentDay.getTime())
+          ? null
+          : await BatchDetail.findOne(
+              {
+                tenantId,
+                isDeleted: false,
+                // never this request's own key: a concurrent twin of this request is a repeat (answered
+                // on the unique index below), not a possible duplicate
+                idempotencyKey: { $ne: idempotencyKey },
+                type,
+                referenceNumber: { $regex: new RegExp(`^\\s*${escapeRegex(String(referenceNumber).trim())}\\s*$`, "i") },
+                batchDate: batchDay,
+                paymentDate: paymentDay,
+              },
+              { _id: 1, referenceNumber: 1, type: 1, createdAt: 1, createdBy: 1, batchStatus: 1 },
+            )
+              .sort({ createdAt: -1 })
+              .lean();
+      if (similar) {
+        return res.status(409).json({
+          success: false,
+          code: "POSSIBLE_DUPLICATE",
+          possibleDuplicate: {
+            kind: "batch",
+            batchId: String(similar._id),
+            referenceNumber: similar.referenceNumber ?? null,
+            type: similar.type ?? null,
+            batchStatus: similar.batchStatus ?? null,
+            createdAt: similar.createdAt ?? null,
+            createdBy: similar.createdBy ? await resolveCreatedByName(similar.createdBy, tenantId) : null,
+            createdByMe: similar.createdBy === createdBy,
+          },
+          message: "A batch with the same type, reference number and dates already exists. Nothing was created; confirm to create another.",
+        });
+      }
+    }
 
     let fileBlobPath = null;
     let fileUrl = null;
@@ -929,6 +969,19 @@ const ADD_PROFILE_SCOPE = "batch.add-profile";
 // completion fails and it takes the payment back out (see addPaymentToBatch).
 export const ADD_PROFILE_KEY_RELEASE_MS = 2 * 60 * 1000;
 
+/**
+ * Possible duplicates (Option C, owner 2026-12-29): a NEW submission that looks identical to one
+ * already recorded is answered 409 POSSIBLE_DUPLICATE with what was recorded; nothing is created and
+ * the key is not used. Submitting again with `confirmPossibleDuplicate: true` creates it: a warning,
+ * never a refusal. A retry with a known key is answered by the key first (replay / 409), never warned.
+ * Manual Payment Entry: another Manual Payment entry of the same batch for the same member and amount.
+ * Create Batch Payment: a batch of the tenant, not deleted, with the same type, reference number
+ * (trimmed, case-insensitive), batch date and payment date.
+ */
+const confirmsPossibleDuplicate = (body) =>
+  body?.confirmPossibleDuplicate === true || body?.confirmPossibleDuplicate === "true";
+const escapeRegex = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 /** What an add-profile key was first used for, and whether that payment was added. */
 async function addProfileKeyOutcome(prior, tenantId, key) {
   const fp = prior?.fingerprint || {};
@@ -1105,6 +1158,36 @@ export async function addPaymentToBatch(req, res) {
       membershipNumber: membershipNumberTrimmed,
       amountCents: amountInCents,
     };
+    if (!confirmsPossibleDuplicate(body)) {
+      const keyKnown = await IdempotencyRecord.exists({ tenantId, scope: ADD_PROFILE_SCOPE, key: idempotencyKey });
+      const similar = keyKnown
+        ? null
+        : (batch.batchPayments || []).filter(
+            (p) =>
+              p?.idempotencyKey &&
+              p.idempotencyKey !== idempotencyKey &&
+              String(p.membershipNumber || "").trim() === membershipNumberTrimmed &&
+              p.fileRow?.valueForPeriodSelected === amountInCents,
+          );
+      if (similar?.length) {
+        const latest = similar.reduce((a, b) => ((b.addedAt ?? 0) > (a.addedAt ?? 0) ? b : a));
+        const me = String(req.user?.userId || req.user?.id || req.user?.sub || "");
+        return res.status(409).json({
+          success: false,
+          code: "POSSIBLE_DUPLICATE",
+          possibleDuplicate: {
+            kind: "manualPayment",
+            count: similar.length,
+            membershipNumber: membershipNumberTrimmed,
+            amountCents: amountInCents,
+            addedAt: latest.addedAt ?? null,
+            addedBy: latest.addedBy ? await resolveCreatedByName(latest.addedBy, tenantId) : null,
+            addedByMe: Boolean(me && latest.addedBy === me),
+          },
+          message: "A payment for this member with the same amount is already in this batch. Nothing was added; confirm to add another.",
+        });
+      }
+    }
     let claimId = uuidv4();
     try {
       await IdempotencyRecord.create({
