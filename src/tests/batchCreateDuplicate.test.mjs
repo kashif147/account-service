@@ -709,3 +709,33 @@ test("a batch that never failed is unaffected: pending batches queue and post as
   const b = await BatchDetail.findOne({ _id: r1.id, tenantId: TA }).lean();
   assert.deepEqual([b.batchStatus, b.processingFailedAt ?? null], ["processed", null]);
 });
+
+// The live path is the cron (the batch.process.requested consumer has no publisher today): it claims
+// queued -> processing_in_progress itself and then runs the job with alreadyClaimed. Both steps exclude
+// the marker. Other batches of this file are settled first so the cron's oldest-first pick and its
+// "one batch in progress" wait cannot make the check vacuous.
+const { tick: cronTick } = await import("../services/batch.processing.cron.service.js");
+test("the cron path: a marked queued batch is never claimed or posted; an unmarked one still is", { skip }, async () => {
+  await BatchDetail.updateMany(
+    { tenantId: TA, batchStatus: { $in: ["queued", "processing", "processing_in_progress"] } },
+    { $set: { batchStatus: "processed" } }
+  );
+  const marked = await create(fields({ referenceNumber: "BR-CRON-MARKED", idempotencyKey: key("cron-marked") }), { file: oneRow() });
+  await BatchDetail.updateOne({ _id: marked.id, tenantId: TA }, { $set: { batchStatus: "queued", processingFailedAt: new Date("2026-03-01") } });
+  await cronTick();
+  await cronTick();
+  assert.equal((await BatchDetail.findOne({ _id: marked.id, tenantId: TA }).lean()).batchStatus, "queued");
+  assert.equal(await batchGl("BR-CRON-MARKED"), 0);
+  // already claimed (e.g. the claim happened before the marker was read): the load refuses it too
+  await BatchDetail.updateOne({ _id: marked.id, tenantId: TA }, { $set: { batchStatus: "processing_in_progress" } });
+  const run = await runBatchProcessing(marked.id, TA, { alreadyClaimed: true });
+  assert.equal(run.success, false, JSON.stringify(run));
+  assert.equal(await batchGl("BR-CRON-MARKED"), 0);
+  await BatchDetail.updateOne({ _id: marked.id, tenantId: TA }, { $set: { batchStatus: "failed" } });
+  // control: an unmarked queued batch is claimed and posted by the cron
+  const plain = await create(fields({ referenceNumber: "BR-CRON-PLAIN", idempotencyKey: key("cron-plain") }), { file: oneRow() });
+  assert.equal((await processBatch(plain.id)).status, 202);
+  await cronTick();
+  assert.equal((await BatchDetail.findOne({ _id: plain.id, tenantId: TA }).lean()).batchStatus, "processed");
+  assert.equal(await batchGl("BR-CRON-PLAIN"), 1);
+});

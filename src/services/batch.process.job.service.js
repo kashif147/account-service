@@ -61,6 +61,7 @@ export async function runBatchProcessing(
         _id: batchDetailId,
         isDeleted: false,
         batchStatus: "processing_in_progress",
+        processingFailedAt: null,
       }).lean()
     : await BatchDetail.findOneAndUpdate(
         {

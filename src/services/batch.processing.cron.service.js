@@ -7,7 +7,8 @@ const DEFAULT_INTERVAL_MS = 30 * 1000;
 let timer = null;
 let isRunning = false;
 
-async function tick() {
+// Exported for tests (the cron path claims and loads with alreadyClaimed).
+export async function tick() {
   if (isRunning) return;
   isRunning = true;
   try {
@@ -24,6 +25,8 @@ async function tick() {
       {
         isDeleted: false,
         batchStatus: "queued",
+        // never a batch whose earlier processing failed after posting began (P0 containment)
+        processingFailedAt: null,
       },
       {
         $set: { batchStatus: "processing_in_progress" },

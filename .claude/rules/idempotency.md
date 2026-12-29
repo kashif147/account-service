@@ -95,8 +95,9 @@ processing failed is never processed again. Batch postings carry no per-payment 
 the progress count is written only after each chunk, so whether a payment posted cannot be established:
 `POST /batch-details/process/:id` answers 409 `BATCH_PROCESSING_FAILED` for status "failed" (any case)
 or the permanent `processingFailedAt` marker (set by the job when it fails after posting began, never
-cleared), the queue update's filter also requires no marker, and the job's claim excludes a marked
-batch. Nothing is reversed, deleted or corrected; finance reviews such a batch's ledger entries. The
+cleared), the queue update's filter also requires no marker, and both job paths exclude a marked
+batch: the cron's claim (`queued` -> `processing_in_progress`) and its `alreadyClaimed` load, and the
+consumer path's claim. Nothing is reversed, deleted or corrected; finance reviews such a batch's ledger entries. The
 permanent fix (durable per-payment posting keys with database-level protection over the GL entry and the
 balance update) is still open. Recovery: the
 creating request again (same tab), or delete the pending batch and create it again. Matrix:
