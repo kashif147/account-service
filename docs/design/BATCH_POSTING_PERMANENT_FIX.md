@@ -1,6 +1,7 @@
 # Permanent batch posting protection: design proposal and acceptance matrix
 
-Status: **PROPOSAL for owner approval** (2026-12-29). No code, merge, deploy or data change is made by
+Status: **APPROVED by the owner (2026-12-29), transaction-based design, revision 2** (owner decisions
+and the UAT workstream's review folded in; see section 0). No code, merge, deploy or data change is made by
 this document. It covers the permanent fixes for:
 
 - **B1** (P0, OPEN): re-processing a part-failed batch posts payments twice. Containment on DEV:
@@ -10,15 +11,39 @@ this document. It covers the permanent fixes for:
 
 Containment alone closes neither item.
 
+## 0. Owner decisions and requirements (2026-12-29)
+
+- **Approved:** the transaction-based design. Each payment transaction contains: a durable unique payment
+  posting key, an atomic worker-claim check (a retired worker cannot commit further postings), the ledger
+  entry, the member balance update, the payment posting state and the durable outbox event, all in the
+  same database transaction. Uncertain commit outcomes are handled safely (2.3); downstream consumers
+  tolerate duplicate delivery (2.5). The unique indexes are confirmed before the new protocol is enabled.
+- **Scope (UAT workstream review, owner requirement "no inconsistent ledger/balance updates"):** every
+  posting path, not batches only (section 2.12).
+- **Recovery:** interrupted protocol-2 batches resume automatically ONLY when the previous claim has
+  safely expired or been revoked, every committed payment can be identified, completed payments are not
+  posted again, the remaining payments can be processed consistently, and reconciliation succeeds.
+  Otherwise stop and refer to finance. Resume limit N: **3 proposed, for the owner to confirm**.
+- **Failed batches stay blocked from re-processing**, protocol 2 included (2.7). Legacy (protocol-1)
+  interrupted or failed batches stay frozen. No automatic replay of historical transactions.
+- **Monitoring:** notification-service as the finance channel; persistent alerts that survive broker
+  outages; batch reference, failure reason, processing state and time only (no member or financial
+  detail); technical alerts separate from financial reconciliation notifications; no paid provider and
+  no external email without further approval (2.9).
+- **B1 and B2 stay OPEN**; the account / CRM pair stays unapproved for UAT until acceptance passes; no DEV
+  deploy without owner approval; a controlled DEV test plan is approved before any live DEV test batch.
+
 ## 1. Assessment: database topology and transactions
 
 | Environment | Topology | Multi-document transactions | How established |
 |---|---|---|---|
 | DEV (`account-service-dev`) | MongoDB Atlas, 3-member replica set, writable primary, server 8.0, logical sessions 30 min | **Supported**: a probe started a snapshot / majority transaction, read inside it and aborted it (no write) | Read-only probe from the running DEV container, 2026-12-29 |
-| UAT | Recorded layout: the same Atlas cluster as DEV, separate database names | **Expected to be the same**; NOT probed | Not read: the standing rule forbids any UAT read. The same read-only probe can be run against UAT only with the owner's approval (by the UAT session) |
+| UAT | Replica set, 3 members, server 8.0.40, not mongos, writable primary, logical sessions 30 min; account-service runs with `NODE_ENV=staging`, so `autoIndex` is on there | **Supported**: transaction started, read OK, aborted cleanly, no writes (2026-12-29T16:55Z) | **Measured by the UAT workstream** (owner-approved, read-only); not read by this workstream |
 | Tests | Throwaway `mongod`, standalone today: no transactions | Not available today | A throwaway **single-node replica set** (`mongod --replSet`, `replSetInitiate`) on a temp dbpath and a random loopback port gives real transactions offline. Nothing deployed changes |
 
-Conclusion: transactions are suitable and are the primary design (section 2). The design fails closed
+Conclusion: transactions are suitable in both environments and are the design (section 2). Index
+creation must not rely on `autoIndex` (on in UAT, off in production): the new indexes are created
+explicitly and confirmed (fail closed) as #50 does. The design fails closed
 where they are unavailable (503, no posting), and section 3 gives the alternative without transactions,
 in case the owner prefers it or a target environment lacks them.
 
@@ -83,6 +108,13 @@ re-processed; interrupted or failed means failed with `requiresReconciliation`.
 The transaction commits or nothing is visible. A transient error (write conflict, failover) is retried
 by `withTransaction`. After commit the worker moves to the next payment.
 
+**Uncertain commit outcome** (`UnknownTransactionCommitResult`, a lost connection during commit, a
+timeout): the payment is never re-posted on a guess. The worker re-reads, outside any transaction and
+with majority read concern, the posting document by its key: present means committed (count it, go on);
+absent after the commit retries are exhausted means not committed. In both cases a repeat attempt is
+safe, because the unique key makes a second commit impossible. If the read itself cannot be made, the
+worker stops; the batch is left to the lease and recovery (no posting without a definite state).
+
 `postBalancedJournal` serves every journal type. This change adds a **session-aware batch posting path**
 (same line building, same accounts) and leaves the other callers unchanged.
 
@@ -112,7 +144,9 @@ by `withTransaction`. After commit the worker moves to the next payment.
 - **Duplicate message delivery** (`batch.process.requested`, or a duplicate cron tick): the claim is a
   compare-and-set (#55). Even if two runs held work, each payment posts once (above).
 - **Journal event redelivery** (outbox relay retries): `eventKey` is unique in the outbox. Reporting
-  upserts on `(tenant_id, doc_no, line_index)`, so a redelivered event is a no-op.
+  upserts on `(tenant_id, doc_no, line_index)`, so a redelivered event is a no-op. Every other consumer of
+  the events this design moves to the outbox is checked and, where needed, made to dedupe on `eventKey`
+  (notification-service alerts included; matrix row 23).
 
 ### 2.6 Interruption, graceful shutdown and resume
 
@@ -122,19 +156,28 @@ by `withTransaction`. After commit the worker moves to the next payment.
 - **Crash or kill:** #59's lease applies. For **protocol 2** the classification re-queues the batch
   (new claim on the next tick) instead of failing it, because resuming is now safe: posted payments are
   skipped by their posting key.
-- **Resume limit:** after N resumes (proposed 3), the batch is set to failed with
+- **Resume conditions (owner):** a protocol-2 batch is resumed automatically only when all hold:
+  (1) the previous claim expired (no progress for the lease) or was revoked, and the revocation is a
+  committed compare-and-set, so the old worker's next transaction aborts at the fence; (2) every
+  committed payment is identifiable: each posting document matches exactly one GL entry by docNo and
+  one batch payment by `paymentId`; (3) no payment has more than one posting (unique index, re-checked);
+  (4) the remaining payments are still in the batch, unchanged since claiming (amounts and members
+  hashed into the claim); (5) the pre-resume reconciliation of the batch is clean (2.8). If any check
+  fails: the batch is set to failed with `requiresReconciliation`, referred to finance with an alert,
+  and never resumed.
+- **Resume limit:** after N resumes (proposed 3, owner to confirm), the batch is set to failed with
   `requiresReconciliation` and an alert.
 - **Protocol-1 batches** (anything claimed before deploy) keep #59: failed, reconciliation, never
   resumed.
-- **Owner decision needed:** automatic resume of protocol-2 batches, or resume only on a finance action.
-  Recommendation: automatic, since exactly-once is enforced by the database, with the alert raised
-  either way.
+- **Owner decision (2026-12-29):** automatic resume, under the conditions above; alert raised either way.
 
 ### 2.7 Failed protocol-2 batches (#58)
 
-A protocol-2 batch that fails on a row error can be re-processed safely (posted rows are skipped).
-Proposal: keep #58's refusal for **all** failed batches until the owner approves allowing re-processing
-of protocol-2 batches. If approved, the CRM's Trigger Batch explanation changes accordingly.
+**Owner decision (2026-12-29): failed batches stay blocked from re-processing, protocol 2 included.**
+#58's refusal (API 409 `BATCH_PROCESSING_FAILED`, CRM Trigger Batch disabled with the explanation, no
+delete) applies unchanged. Matrix row 21 proves it for a failed protocol-2 batch. Re-processing a failed
+protocol-2 batch is technically safe (posted rows are skipped) but is a future change needing separate
+approval (row 5, "future").
 
 ### 2.8 Reconciliation (read-only)
 
@@ -148,11 +191,20 @@ of protocol-2 batches. If approved, the CRM's Trigger Batch explanation changes 
 
   This is the **pre-promotion assessment** the owner asked for. Run on UAT only with owner approval.
 
-### 2.9 Monitoring
+### 2.9 Monitoring (owner decision 2026-12-29)
 
-Monitoring is a separate owner decision (no monitoring system exists in the platform). Whatever is
-chosen, the interrupted, failed and mismatch alerts go through the **outbox**, so a broker outage
-cannot lose them. Today #59 publishes its event directly, once.
+- **Channel:** notification-service (existing), no paid provider, no external email.
+- **Persistent:** each alert is a record in account-service (`batchAlerts`: kind, batch reference, state,
+  reason, time, acknowledged-by / at) written in the same transaction as the state change it reports,
+  plus an outbox event to notification-service. A broker outage delays delivery; it cannot lose the alert,
+  and the record stays visible until acknowledged.
+- **Content:** batch reference, failure reason, processing state and time only; no member, amount or
+  ledger detail.
+- **Two audiences:** *operational* (technical staff: interrupted processing, resume attempts, irrecoverable
+  failures, index gate closed) and *financial reconciliation* (finance: a batch requiring reconciliation,
+  a reconciliation discrepancy). Separate event types and recipients (to be mapped in notification-service
+  with its owner's routing; recipients by role, never hard-coded people).
+- #59's direct event and log line stay as an additional signal.
 
 ### 2.10 Migration and back-fill
 
@@ -181,6 +233,30 @@ cannot lose them. Today #59 publishes its event directly, once.
 | #59 interrupted processing | The lease and fence are kept. Protocol 2: re-queue (resume) instead of fail; `postingRefs` replaced by posting documents |
 | #60 (in review) | Removes the only other direct batch posting path; required before this |
 | #61 (in review) | Unchanged; still required |
+
+### 2.12 Every posting path (scope extended, owner requirement)
+
+Every GL entry in account-service is created in one place, `postBalancedJournal` (27 callers in 9
+files: journal controller, credit notes, journal adjustments, member credit operations, payment
+reassignment, payments / Stripe webhook, event registration approval, event cancellation refunds,
+reminder eligibility write-off). The balance roll-up is written there and by the two refund re-link
+functions (`relinkRefundGlFromApplicationToMember`, `relinkPostedRefundGlFromRefundDocuments`), which
+rewrite a GL entry's lines and then apply the old effect backwards and the new one forwards, in three
+separate writes.
+
+Today every one of these can leave a GL entry without its roll-up (a crash after `GLTransaction.create`),
+and a retry with the same docNo then returns early and never applies it.
+
+Change (in the same programme, its own PR):
+- `postBalancedJournal` runs the GL entry, the roll-up and the journal event (outbox) in ONE
+  transaction. A caller can pass its own session (the batch path does, to add its claim fence and posting
+  document); otherwise it opens its own.
+- The early return on an existing docNo stays, and becomes safe: for any entry created after the change,
+  existence implies its roll-up committed with it.
+- The two re-link functions run their GL update and both roll-ups in one transaction.
+- Each caller keeps its own idempotency source (credit note docNo, adjustment docNo, payment and refund
+  ids, event registration ids). The matrix gets a row per path family (rows 24-28).
+- Entries created before the change: detection only (the invariant check, 2.4); no automatic correction.
 
 ## 3. Alternative without multi-document transactions
 
@@ -212,7 +288,7 @@ batch, which is a write that needs owner approval.
 | 2 | Same details, different key | Possible-duplicate warning; confirmed: second batch (legitimate) | offline (exists, #57) | as above |
 | 3 | Concurrent process requests | One queues; others 400 `BATCH_ALREADY_QUEUED` | offline (exists, #55) | as above |
 | 4 | Two workers or claims on one batch | One posts; every payment once; the other stops | offline, new | posting count = payments, GL by docNo = payments |
-| 5 | Partial failure (row errors) then re-process (protocol 2, if 2.7 approved) | Posted rows skipped; failed rows posted once; totals equal | offline, new | invariant check output |
+| 5 | FUTURE, only if separately approved: partial failure then re-process (protocol 2) | Posted rows skipped; failed rows posted once; totals equal | not built now | — |
 | 6 | Crash before the first post | Re-queued (protocol 2); resume posts all once | offline, new: SIGKILL child (#59 harness) | counts before and after |
 | 7 | Crash after the GL write, before the roll-up commits | Transaction aborted: no GL entry, no balance; resume posts once | offline, new: kill inside the transaction | GL count, balance equal to recomputed, posting count |
 | 8 | Crash after the roll-up, before commit | Same as 7 | offline, new | same |
@@ -227,7 +303,17 @@ batch, which is a write that needs owner approval.
 | 17 | Indexes missing | No claim, no posting (fail closed) | offline, new | 0 GL entries |
 | 18 | 5,000-row batch | Completes; every payment once; time recorded against develop's | offline, new (performance) | duration, counts |
 | 19 | Tenant isolation | Postings, keys and reconciliation per tenant only | offline, new | cross-tenant assertions |
-| 20 | End to end on DEV | One fictional test batch with Manual Payment entries, processed; reconciliation endpoint clean | **DEV live, needs owner approval** (creates financial records on DEV) | reconciliation output, counts before and after |
+| 20 | End to end on DEV | One fictional test batch with Manual Payment entries, processed; reconciliation endpoint clean | **DEV live, needs owner approval** (creates financial records on DEV); controlled test plan first | reconciliation output, counts before and after |
+| 21 | Failed protocol-2 batch, re-process attempted | API 409 `BATCH_PROCESSING_FAILED`, no queue; CRM Trigger Batch disabled with the explanation, no delete; cron never claims it | offline, new (API) + CRM page test | GL count unchanged; page test |
+| 22 | Uncertain commit outcome (commit result unknown, connection lost at commit) | Outcome resolved by reading the posting document; payment counted once; never re-posted on a guess | offline, new (fault injection at commit) | posting count = GL count = 1 |
+| 23 | Duplicate delivery to downstream consumers (journal event, alerts) | Reporting rows once (upsert); notification shown once (dedupe on eventKey) | offline, new | consumer test output |
+| 24 | Any posting path: crash after the GL write, before the roll-up | Nothing committed; retry posts once with roll-up | offline, new, per path family | GL and balance recomputed equal |
+| 25 | Credit note approve repeated / concurrent | One GL entry, one roll-up | offline, new | invariant |
+| 26 | Journal adjustment approve repeated / concurrent | One GL entry, one roll-up | offline, new | invariant |
+| 27 | Stripe webhook redelivered / concurrent with reconcile | One GL entry, one roll-up | offline, new | invariant |
+| 28 | Refund re-link crash between its writes | Either old or new state, never mixed; balance equal to recomputed | offline, new | invariant |
+| 29 | Alert persistence: broker down when an interruption is classified | Alert record committed with the classification; delivered when the broker returns; content has no member or amount | offline, new | alert record, outbox PENDING then PUBLISHED |
+| 30 | Resume refused when an integrity check fails (e.g. a posting with no GL entry, a changed payment) | Batch failed + requiresReconciliation + finance alert; no posting | offline, new | GL count unchanged; alert record |
 
 ## 5. Release gate
 
@@ -246,13 +332,16 @@ The financial integrity suite becomes a mandatory release gate for account-servi
 
 ## 6. Estimate and risks
 
-**Estimate:** about 4-6 working days, in reviewable increments:
+**Estimate:** about 6-9 working days with the extended scope (2.12) and monitoring (2.9), in reviewable
+increments, each its own PR for owner approval:
 
 - (a) replica-set test harness + posting collection + indexes + fail-closed gate;
 - (b) transactional batch posting path + fence + outbox;
 - (c) resume / graceful shutdown / protocol versioning;
 - (d) reconciliation endpoint + assessment script + invariant suite + 5,000-row test;
-- (e) CRM changes, if 2.7 is approved.
+- (e) transactional `postBalancedJournal` and the re-link functions for every posting path (2.12);
+- (f) persistent alerts + notification-service routing (2.9; notification-service is its own PR);
+- (g) CRM: the reconciliation view and the alert surface (look-only), no change to Trigger Batch (2.7).
 
 **Risks:**
 - **Throughput:** about 5 writes per payment in one transaction; a 5,000-row batch takes longer.
