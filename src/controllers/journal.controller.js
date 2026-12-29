@@ -1010,6 +1010,15 @@ function resolveBatchClearingCode(batchType) {
   return "1230";
 }
 
+/** The batch job's claim on a batch is gone (classified as interrupted): stop posting. */
+export class BatchClaimLostError extends Error {
+  constructor(batchDetailId) {
+    super(`Batch ${batchDetailId ?? ""} is no longer claimed by this worker (classified as interrupted); posting stopped`);
+    this.name = "BatchClaimLostError";
+    this.code = "BATCH_CLAIM_LOST";
+  }
+}
+
 /**
  * Process batch payments with clearing account mapping by batch type.
  * - deduction => 1230
@@ -1052,6 +1061,11 @@ export async function runProcessBatchPayments(
   const clearingCode = resolveBatchClearingCode(batchType);
   const results = [];
   const errors = [];
+  // Interrupted-processing containment (P0, 2026-12-29): optional write-ahead hook of the batch job.
+  // beforePost(ref) records the payment's reference (with the docNo it is about to be posted under) before
+  // the post, conditionally on the job's claim, and returns false when the claim is gone (classified as
+  // interrupted): posting stops before that payment. Callers without the hook are unchanged.
+  const beforePost = typeof options.beforePost === "function" ? options.beforePost : null;
 
   for (let i = 0; i < batchPayments.length; i++) {
     const row = batchPayments[i];
@@ -1084,6 +1098,17 @@ export async function runProcessBatchPayments(
       ...creditLines,
     ];
 
+    const docNo = `batch-${randomUUID()}`;
+    if (beforePost) {
+      const ok = await beforePost({
+        index: i,
+        rowIndex,
+        membershipNumber: String(membershipNumber),
+        amount: amountNum,
+        docNo,
+      });
+      if (!ok) throw new BatchClaimLostError(batchDetailId);
+    }
     try {
       const memoParts = [];
       if (batchName) memoParts.push(`Batch: ${batchName}`);
@@ -1096,7 +1121,7 @@ export async function runProcessBatchPayments(
         tenantId,
         profileId: row?.profileId ? String(row.profileId) : undefined,
         docType: "Receipt",
-        docNo: `batch-${randomUUID()}`,
+        docNo,
         memo: memoParts.join(" | "),
         lines,
         operation: "batch_payment",

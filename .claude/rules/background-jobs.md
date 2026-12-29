@@ -12,7 +12,9 @@ to 500, payment batch processing up to 5000), where an unwrapped loop can exhaus
 
 Started on app boot in `src/app.js`, stopped on `SIGTERM`/`SIGINT`:
 
-- `batch.processing.cron.service.js` — processes queued batch payment/membership-status jobs
+- `batch.processing.cron.service.js` — processes queued batch payment/membership-status jobs. Each tick first runs
+  `batch.recovery.service.js` (classifies batches with no processing progress for `BATCH_PROCESS_LEASE_MS` as
+  failed + requiring reconciliation; see `idempotency.md`), then claims the oldest queued batch with its own claim id
   (`batch.process.job.service.js`, `batch.payment.process.service.js`,
   `batch.membershipStatus.service.js`).
 - `directDebitPrepare.cron.service.js` — prepares eligible SEPA Direct Debit runs

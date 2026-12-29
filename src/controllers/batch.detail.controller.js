@@ -722,6 +722,10 @@ export async function resolveBatchException(req, res) {
         message: "Batch not found. Please check the batch ID.",
       });
     }
+    // a failed batch's payments are what finance reconciles against: never changed (P0 containment)
+    if (isFailedProcessing(batch)) {
+      return res.status(409).json(failedProcessingRefusal(batch));
+    }
 
     const exceptions = batch.batchExceptions || [];
     const refKey = (ex) =>
@@ -843,6 +847,10 @@ export async function excludeBatchPaymentsToExceptions(req, res) {
       });
     }
 
+    // a failed batch's payments are what finance reconciles against: never changed (P0 containment)
+    if (isFailedProcessing(batch)) {
+      return res.status(409).json(failedProcessingRefusal(batch));
+    }
     const st = String(batch.batchStatus || "").trim().toLowerCase();
     if (st !== "pending") {
       return res.status(400).json({

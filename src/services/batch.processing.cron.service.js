@@ -1,27 +1,48 @@
 import BatchDetail from "../models/batch.detail.model.js";
+import { randomUUID } from "node:crypto";
 import { runBatchProcessing } from "./batch.process.job.service.js";
+import { recoverInterruptedBatches } from "./batch.recovery.service.js";
 import logger from "../config/logger.js";
 
 const DEFAULT_INTERVAL_MS = 30 * 1000;
 
 let timer = null;
-let isRunning = false;
+// a tick is classifying, checking or claiming (ticks never overlap in that section)
+let ticking = false;
+// the claim of the run this cron started and is still awaiting (null when none)
+let runningClaim = null;
 
 // Exported for tests (the cron path claims and loads with alreadyClaimed).
 export async function tick() {
-  if (isRunning) return;
-  isRunning = true;
+  if (ticking) return;
+  ticking = true;
+  let myClaim = null;
+  let next = null;
   try {
+    // Interrupted-processing containment (P0, 2026-12-29): first classify batches whose processing
+    // stopped making progress (restart, or a hung worker), so they never block the queue.
+    try {
+      await recoverInterruptedBatches();
+    } catch (error) {
+      logger.error({ err: error.message }, "[BatchCron] interrupted-batch recovery failed");
+    }
+    // a run of this process still holds its claim: wait for it. A run whose batch was classified as
+    // interrupted has lost its claim (it stops at its next write) and no longer blocks the queue.
+    if (runningClaim) {
+      const stillOwned = await BatchDetail.exists({ processingClaimId: runningClaim, batchStatus: "processing_in_progress" });
+      if (stillOwned) return;
+      runningClaim = null;
+    }
     const inProgressBatch = await BatchDetail.findOne({
       isDeleted: false,
       batchStatus: "processing_in_progress",
     })
       .select("_id")
       .lean();
-
     if (inProgressBatch) return;
 
-    const nextQueuedBatch = await BatchDetail.findOneAndUpdate(
+    myClaim = randomUUID();
+    next = await BatchDetail.findOneAndUpdate(
       {
         isDeleted: false,
         batchStatus: "queued",
@@ -29,7 +50,14 @@ export async function tick() {
         processingFailedAt: null,
       },
       {
-        $set: { batchStatus: "processing_in_progress" },
+        $set: {
+          batchStatus: "processing_in_progress",
+          processingStartedAt: new Date(),
+          processingCompletedAt: null,
+          processingClaimId: myClaim,
+          processingProgressAt: new Date(),
+          postingStartedAt: null,
+        },
       },
       {
         sort: { createdAt: 1 },
@@ -38,12 +66,20 @@ export async function tick() {
     )
       .select("_id tenantId")
       .lean();
+    if (!next) return;
+    runningClaim = myClaim;
+  } catch (error) {
+    logger.error({ err: error.message }, "[BatchCron] tick failed");
+    return;
+  } finally {
+    ticking = false;
+  }
 
-    if (!nextQueuedBatch) return;
-
-    const batchId = String(nextQueuedBatch._id);
-    const result = await runBatchProcessing(batchId, nextQueuedBatch.tenantId || null, {
+  try {
+    const batchId = String(next._id);
+    const result = await runBatchProcessing(batchId, next.tenantId || null, {
       alreadyClaimed: true,
+      claimId: myClaim,
     });
     if (!result.success) {
       logger.warn(
@@ -52,9 +88,9 @@ export async function tick() {
       );
     }
   } catch (error) {
-    logger.error({ err: error.message }, "[BatchCron] tick failed");
+    logger.error({ err: error.message }, "[BatchCron] run failed");
   } finally {
-    isRunning = false;
+    if (runningClaim === myClaim) runningClaim = null;
   }
 }
 
