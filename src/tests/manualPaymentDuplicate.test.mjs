@@ -438,7 +438,8 @@ test("invalid requests sent straight to the API create no payment, no key claim 
   assert.deepEqual(await financialCounts(), before);
 });
 
-for (const status of ["queued", "processing", "processing_in_progress", "processed", "Processed"]) {
+// "failed": processing failed part-way; the CRM offers Add Members only while pending, as here
+for (const status of ["queued", "processing", "processing_in_progress", "processed", "Processed", "failed"]) {
   test(`a batch that is ${status}: 409 BATCH_NOT_PENDING, nothing added, the key retired (definitive for the CRM)`, { skip }, async () => {
     const b = await newBatch();
     await BatchDetail.updateOne({ _id: b.id, tenantId: TA }, { $set: { batchStatus: status } });
