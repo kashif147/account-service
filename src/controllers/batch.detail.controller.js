@@ -426,6 +426,8 @@ export async function deleteBatchDetail(req, res) {
       tenantId,
       isDeleted: false,
       batchStatus: "pending",
+      // never a batch whose processing failed (P0 containment): its ledger entries need review
+      processingFailedAt: null,
     };
 
     // Mongo + Azure cannot share one transaction; we delete Mongo first and restore
@@ -475,13 +477,16 @@ export async function deleteBatchDetail(req, res) {
     }
 
     const any = await BatchDetail.findOne({ _id: batchDetailId, tenantId })
-      .select("isDeleted tenantId batchStatus")
+      .select("isDeleted tenantId batchStatus processingFailedAt processedTransactions totalTransactions")
       .lean();
     if (!any || any.isDeleted) {
       return res.status(404).json({
         success: false,
         message: "Batch detail not found",
       });
+    }
+    if (isFailedProcessing(any)) {
+      return res.status(409).json(failedProcessingRefusal(any));
     }
     return res.status(400).json({
       success: false,

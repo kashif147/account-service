@@ -739,3 +739,24 @@ test("the cron path: a marked queued batch is never claimed or posted; an unmark
   assert.equal((await BatchDetail.findOne({ _id: plain.id, tenantId: TA }).lean()).batchStatus, "processed");
   assert.equal(await batchGl("BR-CRON-PLAIN"), 1);
 });
+
+const deleteBatch = (batchId) => fetch(`http://127.0.0.1:${port()}/api/batch-details/${batchId}`, {
+  method: "DELETE",
+  headers: { authorization: CRM_A },
+}).then(async (r) => ({ status: r.status, json: await r.json().catch(() => null) }));
+
+test("a batch whose processing failed cannot be deleted (409 BATCH_PROCESSING_FAILED), marker or status; a pending batch still can", { skip }, async () => {
+  for (const [ref, set] of [
+    ["BR-DEL-FAILED", { batchStatus: "failed" }],
+    ["BR-DEL-MARKED", { batchStatus: "pending", processingFailedAt: new Date("2026-03-01") }],
+  ]) {
+    const r1 = await create(fields({ referenceNumber: ref, idempotencyKey: key(ref.toLowerCase()) }), { file: oneRow() });
+    await BatchDetail.updateOne({ _id: r1.id, tenantId: TA }, { $set: set });
+    const rs = await Promise.all([1, 2].map(() => deleteBatch(r1.id)));
+    assert.deepEqual(rs.map((r) => [r.status, r.json?.code]), [[409, "BATCH_PROCESSING_FAILED"], [409, "BATCH_PROCESSING_FAILED"]], ref);
+    assert.equal(await count(TA, { _id: r1.id }), 1, `${ref} kept`);
+  }
+  const plain = await create(fields({ referenceNumber: "BR-DEL-PENDING", idempotencyKey: key("del-pending") }));
+  assert.equal((await deleteBatch(plain.id)).status, 200);
+  assert.equal(await count(TA, { _id: plain.id }), 0);
+});
