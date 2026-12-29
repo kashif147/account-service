@@ -90,7 +90,15 @@ update's filter); batches created before the fix carry no status and are unaffec
 compare-and-set on the `batchStatus` the request read (P0, 2026-12-29): batch GL posting has no
 per-payment duplicate guard (random `docNo`), so of concurrent process requests only one queues, and a
 request overtaken by the job (claimed or processed since its read) gets 400 `BATCH_ALREADY_QUEUED`
-and queues nothing. Known gap (separate, not fixed): re-processing a batch whose processing `failed`
-part-way posts its already-posted payments again. Recovery: the
+and queues nothing. Containment (P0, owner 2026-12-29; NOT the permanent fix): a batch whose
+processing failed is never processed again. Batch postings carry no per-payment key and no batch id, and
+the progress count is written only after each chunk, so whether a payment posted cannot be established:
+`POST /batch-details/process/:id` answers 409 `BATCH_PROCESSING_FAILED` for status "failed" (any case)
+or the permanent `processingFailedAt` marker (set by the job when it fails after posting began, never
+cleared), the queue update's filter also requires no marker, and both job paths exclude a marked
+batch: the cron's claim (`queued` -> `processing_in_progress`) and its `alreadyClaimed` load, and the
+consumer path's claim. Nothing is reversed, deleted or corrected; finance reviews such a batch's ledger entries. The
+permanent fix (durable per-payment posting keys with database-level protection over the GL entry and the
+balance update) is still open. Recovery: the
 creating request again (same tab), or delete the pending batch and create it again. Matrix:
 `src/tests/batchCreateDuplicate.test.mjs` and `manualPaymentIdempotencyGate.test.mjs`.

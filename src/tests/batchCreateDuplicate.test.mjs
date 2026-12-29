@@ -539,11 +539,16 @@ test("a process request overtaken by the job (the batch was claimed after it was
   assert.deepEqual([after.batchStatus, after.processedTransactions], ["processing_in_progress", 1]);
 });
 
-test("a batch whose processing failed can still be queued again (unchanged), once", { skip }, async () => {
+// Changed deliberately by the P0 containment (owner, 2026-12-29): this test used to expect one re-queue
+// of a failed batch; a failed batch is now never queued again.
+test("a batch whose processing failed (stored before the marker existed) is never queued again: 409 BATCH_PROCESSING_FAILED, also concurrently", { skip }, async () => {
   const r1 = await create(fields({ referenceNumber: "BR-QFAILED", idempotencyKey: key("qfailed") }), { file: oneRow() });
-  await BatchDetail.updateOne({ _id: r1.id, tenantId: TA }, { $set: { batchStatus: "failed" } });
-  const rs = await Promise.all([1, 2, 3].map(() => processBatch(r1.id)));
-  assert.equal(rs.filter((r) => r.status === 202).length, 1, JSON.stringify(rs));
+  for (const status of ["failed", "Failed", " FAILED "]) {
+    await BatchDetail.updateOne({ _id: r1.id, tenantId: TA }, { $set: { batchStatus: status } });
+    const rs = await Promise.all([1, 2, 3].map(() => processBatch(r1.id)));
+    assert.deepEqual(rs.map((r) => [r.status, r.json?.code]), [1, 2, 3].map(() => [409, "BATCH_PROCESSING_FAILED"]), status);
+    assert.equal((await BatchDetail.findOne({ _id: r1.id, tenantId: TA }).lean()).batchStatus.trim(), status.trim(), "status untouched (the schema trims)");
+  }
 });
 
 // Duplicate delivery (owner condition on #55, 2026-12-29): the job is started by the cron and by the
@@ -605,4 +610,153 @@ test("concurrent Manual Payment entries and a processing request: every accepted
   // after queueing, every new entry is refused at the update
   const late = await addManual(r1.id, ref, key("race-mp-late"));
   assert.deepEqual([late.status, late.json?.code], [409, "BATCH_NOT_PENDING"]);
+});
+
+
+// ---- P0 containment (owner, 2026-12-29): a batch whose processing failed part-way is never processed
+// again. Fictional data, throwaway mongod. The failure is a database error on the progress update after
+// the first chunk was posted (PROCESS_BATCH_CHUNK_SIZE is read at import, so the test makes chunk 1 the
+// whole batch and fails the first progress write instead: the payments are posted, the job fails).
+async function failPartWay(batchId) {
+  const real = BatchDetail.updateOne.bind(BatchDetail);
+  let thrown = false;
+  BatchDetail.updateOne = function (filter, update, ...rest) {
+    const set = update?.$set || {};
+    if (!thrown && "processedTransactions" in set && !("batchStatus" in set)) {
+      thrown = true;
+      throw new Error("simulated database failure after posting began");
+    }
+    return real(filter, update, ...rest);
+  };
+  try {
+    return await runBatchProcessing(batchId, TA, {});
+  } finally {
+    BatchDetail.updateOne = real;
+  }
+}
+
+test("partial failure: posted payments stay, the batch is failed with a permanent marker, and it is never processed again", { skip }, async () => {
+  const ref = "BR-PARTFAIL";
+  const r1 = await create(fields({ referenceNumber: ref, idempotencyKey: key("partfail") }), { file: oneRow() });
+  assert.equal((await addManual(r1.id, ref, key("partfail-m1"))).status, 200);
+  assert.equal((await processBatch(r1.id)).status, 202);
+  const run = await failPartWay(r1.id);
+  assert.equal(run.success, false, JSON.stringify(run));
+  const failed = await BatchDetail.findOne({ _id: r1.id, tenantId: TA }).lean();
+  assert.equal(failed.batchStatus, "failed");
+  assert.ok(failed.processingFailedAt instanceof Date);
+  const posted = await batchGl(ref);
+  assert.equal(posted, 2, "both payments were posted before the failure");
+  const glBefore = await GL.countDocuments({ tenantId: TA });
+
+  // repeated and concurrent re-processing attempts: all refused, nothing queued or posted
+  const rs = await Promise.all([1, 2, 3, 4, 5].map(() => processBatch(r1.id)));
+  assert.deepEqual(rs.map((r) => [r.status, r.json?.code]), [1, 2, 3, 4, 5].map(() => [409, "BATCH_PROCESSING_FAILED"]));
+  assert.match(rs[0].json.message, /may already be posted/);
+  // duplicate delivery to the job, and the cron's claim, post nothing
+  const again = await Promise.all([1, 2].map(() => runBatchProcessing(r1.id, TA, {})));
+  assert.ok(again.every((r) => !r.success && !r.processed), JSON.stringify(again));
+  assert.equal(await batchGl(ref), posted);
+  assert.equal(await GL.countDocuments({ tenantId: TA }), glBefore);
+
+  // existing records preserved: same payments on the batch, its ledger entries untouched
+  const after = await BatchDetail.findOne({ _id: r1.id, tenantId: TA }).lean();
+  assert.equal(after.batchPayments.length, failed.batchPayments.length);
+  assert.equal(after.batchStatus, "failed");
+  assert.equal(String(after.processingFailedAt), String(failed.processingFailedAt));
+});
+
+test("the marker holds even if the status is changed back: re-queue refused, and the job will not claim a queued batch that carries it", { skip }, async () => {
+  const ref = "BR-MARKED";
+  const r1 = await create(fields({ referenceNumber: ref, idempotencyKey: key("marked") }), { file: oneRow() });
+  await BatchDetail.updateOne({ _id: r1.id, tenantId: TA }, { $set: { batchStatus: "pending", processingFailedAt: new Date("2026-03-01") } });
+  const r = await processBatch(r1.id);
+  assert.deepEqual([r.status, r.json?.code], [409, "BATCH_PROCESSING_FAILED"]);
+  await BatchDetail.updateOne({ _id: r1.id, tenantId: TA }, { $set: { batchStatus: "queued" } });
+  const run = await runBatchProcessing(r1.id, TA, {});
+  assert.equal(run.success, false, JSON.stringify(run));
+  assert.equal(await batchGl(ref), 0);
+  assert.equal((await BatchDetail.findOne({ _id: r1.id, tenantId: TA }).lean()).batchStatus, "queued");
+});
+
+test("a batch that fails while it is being read for queueing is not queued: the queue update itself excludes the marker", { skip }, async () => {
+  const ref = "BR-FAILRACE";
+  const r1 = await create(fields({ referenceNumber: ref, idempotencyKey: key("failrace") }), { file: oneRow() });
+  const real = BatchDetail.updateOne.bind(BatchDetail);
+  BatchDetail.updateOne = async function (filter, update, ...rest) {
+    if (update?.$set?.batchStatus === "queued") {
+      // the marker lands between the request's read and its queue update (status unchanged)
+      await real({ _id: r1.id, tenantId: TA }, { $set: { processingFailedAt: new Date() } });
+    }
+    return real(filter, update, ...rest);
+  };
+  let r;
+  try {
+    r = await processBatch(r1.id);
+  } finally {
+    BatchDetail.updateOne = real;
+  }
+  assert.deepEqual([r.status, r.json?.code], [409, "BATCH_PROCESSING_FAILED"]);
+  assert.notEqual((await BatchDetail.findOne({ _id: r1.id, tenantId: TA }).lean()).batchStatus, "queued");
+});
+
+test("a batch that never failed is unaffected: pending batches queue and post as before", { skip }, async () => {
+  const ref = "BR-NOTFAILED";
+  const r1 = await create(fields({ referenceNumber: ref, idempotencyKey: key("notfailed") }), { file: oneRow() });
+  assert.equal((await processBatch(r1.id)).status, 202);
+  assert.equal((await runBatchProcessing(r1.id, TA, {})).success, true);
+  assert.equal(await batchGl(ref), 1);
+  const b = await BatchDetail.findOne({ _id: r1.id, tenantId: TA }).lean();
+  assert.deepEqual([b.batchStatus, b.processingFailedAt ?? null], ["processed", null]);
+});
+
+// The live path is the cron (the batch.process.requested consumer has no publisher today): it claims
+// queued -> processing_in_progress itself and then runs the job with alreadyClaimed. Both steps exclude
+// the marker. Other batches of this file are settled first so the cron's oldest-first pick and its
+// "one batch in progress" wait cannot make the check vacuous.
+const { tick: cronTick } = await import("../services/batch.processing.cron.service.js");
+test("the cron path: a marked queued batch is never claimed or posted; an unmarked one still is", { skip }, async () => {
+  await BatchDetail.updateMany(
+    { tenantId: TA, batchStatus: { $in: ["queued", "processing", "processing_in_progress"] } },
+    { $set: { batchStatus: "processed" } }
+  );
+  const marked = await create(fields({ referenceNumber: "BR-CRON-MARKED", idempotencyKey: key("cron-marked") }), { file: oneRow() });
+  await BatchDetail.updateOne({ _id: marked.id, tenantId: TA }, { $set: { batchStatus: "queued", processingFailedAt: new Date("2026-03-01") } });
+  await cronTick();
+  await cronTick();
+  assert.equal((await BatchDetail.findOne({ _id: marked.id, tenantId: TA }).lean()).batchStatus, "queued");
+  assert.equal(await batchGl("BR-CRON-MARKED"), 0);
+  // already claimed (e.g. the claim happened before the marker was read): the load refuses it too
+  await BatchDetail.updateOne({ _id: marked.id, tenantId: TA }, { $set: { batchStatus: "processing_in_progress" } });
+  const run = await runBatchProcessing(marked.id, TA, { alreadyClaimed: true });
+  assert.equal(run.success, false, JSON.stringify(run));
+  assert.equal(await batchGl("BR-CRON-MARKED"), 0);
+  await BatchDetail.updateOne({ _id: marked.id, tenantId: TA }, { $set: { batchStatus: "failed" } });
+  // control: an unmarked queued batch is claimed and posted by the cron
+  const plain = await create(fields({ referenceNumber: "BR-CRON-PLAIN", idempotencyKey: key("cron-plain") }), { file: oneRow() });
+  assert.equal((await processBatch(plain.id)).status, 202);
+  await cronTick();
+  assert.equal((await BatchDetail.findOne({ _id: plain.id, tenantId: TA }).lean()).batchStatus, "processed");
+  assert.equal(await batchGl("BR-CRON-PLAIN"), 1);
+});
+
+const deleteBatch = (batchId) => fetch(`http://127.0.0.1:${port()}/api/batch-details/${batchId}`, {
+  method: "DELETE",
+  headers: { authorization: CRM_A },
+}).then(async (r) => ({ status: r.status, json: await r.json().catch(() => null) }));
+
+test("a batch whose processing failed cannot be deleted (409 BATCH_PROCESSING_FAILED), marker or status; a pending batch still can", { skip }, async () => {
+  for (const [ref, set] of [
+    ["BR-DEL-FAILED", { batchStatus: "failed" }],
+    ["BR-DEL-MARKED", { batchStatus: "pending", processingFailedAt: new Date("2026-03-01") }],
+  ]) {
+    const r1 = await create(fields({ referenceNumber: ref, idempotencyKey: key(ref.toLowerCase()) }), { file: oneRow() });
+    await BatchDetail.updateOne({ _id: r1.id, tenantId: TA }, { $set: set });
+    const rs = await Promise.all([1, 2].map(() => deleteBatch(r1.id)));
+    assert.deepEqual(rs.map((r) => [r.status, r.json?.code]), [[409, "BATCH_PROCESSING_FAILED"], [409, "BATCH_PROCESSING_FAILED"]], ref);
+    assert.equal(await count(TA, { _id: r1.id }), 1, `${ref} kept`);
+  }
+  const plain = await create(fields({ referenceNumber: "BR-DEL-PENDING", idempotencyKey: key("del-pending") }));
+  assert.equal((await deleteBatch(plain.id)).status, 200);
+  assert.equal(await count(TA, { _id: plain.id }), 0);
 });
