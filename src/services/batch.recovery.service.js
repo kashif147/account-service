@@ -14,6 +14,7 @@
 // batch takes. Batches queued behind it then proceed (the cron waits only for a batch in progress).
 import BatchDetail from "../models/batch.detail.model.js";
 import GLTransaction from "../models/glTransaction.model.js";
+import BatchPaymentPosting from "../models/batchPaymentPosting.model.js";
 import logger from "../config/logger.js";
 import { publishBatchProgressEvent } from "./batch.process.job.service.js";
 
@@ -34,7 +35,7 @@ const lastProgress = (b) => b.processingProgressAt || b.processingStartedAt || b
  */
 export async function recoverInterruptedBatches({ now = new Date(), leaseMs = batchProcessLeaseMs() } = {}) {
   const candidates = await BatchDetail.find({ isDeleted: false, batchStatus: "processing_in_progress" })
-    .select("_id tenantId processingClaimId processingProgressAt processingStartedAt postingStartedAt updatedAt createdAt processedTransactions failedTransactions totalTransactions postingRefs queuedBy createdBy description referenceNumber")
+    .select("_id tenantId processingClaimId processingProgressAt processingStartedAt postingStartedAt updatedAt createdAt processedTransactions failedTransactions totalTransactions postingRefs postingProtocol queuedBy createdBy description referenceNumber")
     .lean();
   const classified = [];
   for (const b of candidates) {
@@ -48,7 +49,12 @@ export async function recoverInterruptedBatches({ now = new Date(), leaseMs = ba
       postedCount = await GLTransaction.countDocuments({ tenantId: String(b.tenantId), docNo: { $in: refs.map((r) => r.docNo).filter(Boolean) } });
     }
     const stage = !b.postingStartedAt ? "before posting" : "after posting began";
-    const reason = `Interrupted ${stage}: no processing progress for more than ${Math.round(leaseMs / 1000)} s (the service restarted or the worker stopped). ${recordedCount} payment(s) recorded before posting, ${postedCount} of them found in the ledger. Not resumed; the batch's ledger entries need reconciliation.`;
+    let reason = `Interrupted ${stage}: no processing progress for more than ${Math.round(leaseMs / 1000)} s (the service restarted or the worker stopped). ${recordedCount} payment(s) recorded before posting, ${postedCount} of them found in the ledger. Not resumed; the batch's ledger entries need reconciliation.`;
+    if (b.postingProtocol === 2 && b.tenantId) {
+      // protocol 2: each posted payment committed with its posting state, in one transaction
+      postedCount = await BatchPaymentPosting.countDocuments({ tenantId: String(b.tenantId), batchDetailId: String(b._id), state: "posted" });
+      reason = `Interrupted ${stage}: no processing progress for more than ${Math.round(leaseMs / 1000)} s (the service restarted or the worker stopped). Protocol 2: ${postedCount} payment(s) posted, each committed with its posting state. Not resumed; the batch needs reconciliation.`;
+    }
     const r = await BatchDetail.updateOne(
       {
         _id: b._id,

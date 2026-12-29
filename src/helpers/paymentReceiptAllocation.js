@@ -88,19 +88,22 @@ function sumOwed1400Rows(rows, { netAcrossRows = false } = {}) {
  * @returns {Promise<{ arrears: number, current: number }>}
  */
 export async function memberOwed1400AllYears(memberId, options = {}) {
-  const { req, ledgerDomain = "membership" } = options;
+  const { req, ledgerDomain = "membership", session = null } = options;
   const tenantId = requireTenantId(options.tenantId || req);
   const mid = String(memberId || "").trim();
   if (!mid) return { arrears: 0, current: 0 };
 
   const balanceKeys = await resolveMemberBalanceKeys(mid, req);
-  const rows = await MaterializedBalance.find({
+  const query = MaterializedBalance.find({
     tenantId,
     memberId: { $in: balanceKeys },
     accountCode: "1400",
     bucket: { $in: ["arrears", "current"] },
     ledgerDomain,
-  }).lean();
+  });
+  // optional ledger transaction: the allocation then reads the balances the posting commits against
+  if (session) query.session(session);
+  const rows = await query.lean();
 
   return sumOwed1400Rows(rows, { netAcrossRows: true });
 }
@@ -142,14 +145,14 @@ export async function buildMemberReceiptCreditEntries(
   memberId,
   amountCents,
   dateInput,
-  { tenantId } = {},
+  { tenantId, session = null } = {},
 ) {
   const tid = requireTenantId(tenantId);
   const mid = String(memberId || "").trim();
   const cents = Math.max(0, Math.round(Number(amountCents) || 0));
   if (!mid || cents <= 0) return [];
 
-  const { arrears, current } = await memberOwed1400AllYears(mid, { tenantId: tid });
+  const { arrears, current } = await memberOwed1400AllYears(mid, { tenantId: tid, session });
   const { toArrears1400, toCurrent1400, toAdvance2020 } =
     allocateMemberReceiptAmounts(cents, arrears, current);
 

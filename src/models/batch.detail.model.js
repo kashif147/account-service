@@ -80,6 +80,10 @@ const BatchDetailSchema = new mongoose.Schema(
     processingInterruptedAt: { type: Date, default: null },
     // a failed batch whose ledger entries finance has to review (never cleared automatically)
     requiresReconciliation: { type: Boolean, default: false },
+    // posting protocol of this batch's processing (null = never claimed by protocol-2 code). Protocol 2:
+    // one transaction per payment with its durable posting state (batchPaymentPostings), the claim fence
+    // and a deterministic docNo (services/batch.posting.v2.service.js). Set when processing starts.
+    postingProtocol: { type: Number, default: null },
     // written ahead: one entry per payment, with the docNo it is posted under, recorded (conditionally on
     // the claim) BEFORE it is posted. Whether it reached the ledger is looked up by docNo (the
     // classification does so); these are the references finance reconciles with.

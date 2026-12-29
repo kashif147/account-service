@@ -2,6 +2,7 @@ import mongoose from "mongoose";
 import GLTransaction from "../models/glTransaction.model.js";
 import MaterializedBalance from "../models/materializedBalance.model.js";
 import OutboxEvent from "../models/outboxEvent.model.js";
+import BatchPaymentPosting, { BATCH_POSTING_INDEXES } from "../models/batchPaymentPosting.model.js";
 import { AppError } from "../errors/AppError.js";
 import logger from "../config/logger.js";
 
@@ -12,8 +13,9 @@ import logger from "../config/logger.js";
  *    (never assumed: autoIndex is off in production), and
  *  - the database runs a multi-document transaction (a replica set / sharded cluster).
  *
- * Index ownership: the outbox is account-owned and new, so its unique eventKey index is created here
- * (idempotent). The GL {tenantId, docNo} and balance indexes are only VERIFIED: they belong to the ledger
+ * Index ownership: the outbox and the batch posting state are account-owned and new, so their unique
+ * indexes are created here
+ * (idempotent; outbox eventKey, batchPaymentPostings postingKey and batch+payment). The GL {tenantId, docNo} and balance indexes are only VERIFIED: they belong to the ledger
  * tenancy migration (scripts/migrations/ledger-tenancy.js --create-indexes); Model.init() builds them
  * only where autoIndex is on (development, staging, tests). A missing one keeps posting closed (503).
  *
@@ -29,6 +31,8 @@ export const REQUIRED_LEDGER_INDEXES = [
     create: false,
   },
   { model: () => OutboxEvent, key: { eventKey: 1 }, create: true },
+  // protocol-2 batch posting state (account-owned, new): created here, like the outbox
+  ...BATCH_POSTING_INDEXES.map((ix) => ({ model: () => BatchPaymentPosting, key: ix.key, create: true, name: ix.options.name })),
 ];
 
 let state = { ready: false, checkedAt: 0, reason: "not checked", transactions: null, missingIndexes: null };
@@ -50,7 +54,7 @@ async function confirmIndexes() {
     // Model.init() honours autoIndex (builds schema indexes only where it is on) and creates the
     // collection; it never builds an index in production.
     await Model.init();
-    if (spec.create) await Model.collection.createIndex(spec.key, { unique: true });
+    if (spec.create) await Model.collection.createIndex(spec.key, { unique: true, ...(spec.name ? { name: spec.name } : {}) });
     let list = [];
     try {
       list = await Model.collection.indexes();

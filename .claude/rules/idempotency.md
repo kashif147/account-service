@@ -138,9 +138,24 @@ migration because `autoIndex` is off in production), and that a transaction runs
 claimed (a queued batch stays queued); re-checked on demand every `LEDGER_GATE_RECHECK_MS` (15 s).
 Matrix: `src/tests/ledgerIntegrityGate.test.mjs`. Entries written before this change: detection only. Matrix: `src/tests/ledgerTransaction.test.mjs`,
 `ledgerTransactionStandalone.test.mjs`; every throwaway test mongod is a single-node replica set
-(`scripts/test/replset-mongod.mjs`). Still open (next increments): durable per-payment batch posting
-keys (`batchPaymentPostings`), the worker-claim fence inside the same transaction, guarded resume,
-reconciliation and persistent alerts (docs/design/BATCH_POSTING_PERMANENT_FIX.md). Possible duplicate batch (Option
+(`scripts/test/replset-mongod.mjs`). Protocol 2 (increment c1, `services/batch.posting.v2.service.js`): every batch the job starts is processed
+under `postingProtocol: 2` (a batch whose posting began under the old protocol is not continued: failed +
+reconciliation). Each payment is ONE transaction: the claim fence first (conditional write on the batch:
+claim id + protocol, so a revoked or taken-over worker commits nothing), then its durable posting state in
+`batchPaymentPostings` (unique `{tenantId, postingKey}` `bp:v2:{batchDetailId}:{paymentId}` and
+`{tenantId, batchDetailId, paymentId}`, created by the ledger gate), the GL entry under the deterministic
+docNo `batch-v2-{batchDetailId}-{paymentId}`, its roll-up and its event; the credit allocation is read inside
+it. A payment with a posting state is never posted again (replay); a GL entry under its docNo without one is
+an integrity failure. Only validation refusals are row failures (`rejected`, durable). Claim loss stops the
+run; integrity failures, transactions unavailable, an unresolved commit or any other error stop the batch
+(failed + marker + reconciliation; c2 adds guarded resume), never counted as failed rows. An uncertain commit
+is resolved by the posting key. Counts come from the posting state; `processed` only when posted + rejected =
+payments and the batch reconciles with the ledger (`checkBatchPostingIntegrity`, also run before posting).
+Payment ids must be present and distinct, else failed before posting (no reconciliation). No `postingRefs`
+for protocol 2. The old random-docNo `runProcessBatchPayments` is removed. Matrix:
+`src/tests/batchPostingProtocol2.test.mjs`, crash points in `batchCreateDuplicate.test.mjs`. Still open:
+c2 (own statuses legacy workers never claim, 3 guarded recovery attempts), reconciliation view,
+persistent alerts (docs/design/BATCH_POSTING_PERMANENT_FIX.md). Possible duplicate batch (Option
 C, 2026-12-29): with a new key, a non-deleted batch of the tenant with the same type, reference number
 (trimmed, case-insensitive), batch date and payment date (never one with this request's own key) gives
 409 `POSSIBLE_DUPLICATE` {kind: "batch", batchId, referenceNumber, type, batchStatus, createdAt,

@@ -1,6 +1,14 @@
 import BatchDetail from "../models/batch.detail.model.js";
 import { randomUUID } from "node:crypto";
-import { runProcessBatchPayments, BatchClaimLostError } from "../controllers/journal.controller.js";
+import { BatchClaimLostError } from "../controllers/journal.controller.js";
+import {
+  BATCH_POSTING_PROTOCOL,
+  BatchIntegrityError,
+  checkBatchPostingIntegrity,
+  checkPaymentIds,
+  postBatchPaymentV2,
+  postingCounts,
+} from "./batch.posting.v2.service.js";
 import logger from "../config/logger.js";
 import { ensureLedgerIntegrity } from "./ledgerIntegrityGate.service.js";
 import { publisher } from "../rabbitMQ/index.js";
@@ -207,212 +215,157 @@ export async function runBatchProcessing(
     return { success: false, message: "Batch has no batchPayments to process" };
   }
 
-  const chunkSize = Math.max(1, PROCESS_BATCH_CHUNK_SIZE);
-  let postingStartedAt = null;
-  const allResults = [];
-  const allErrors = [];
-  let totalProcessed = 0;
-  let totalFailed = 0;
   const totalTransactions = batchPayments.length;
+  const progressEvery = Math.max(1, PROCESS_BATCH_CHUNK_SIZE);
+  const event = (eventType, payload) =>
+    publishBatchProgressEvent({
+      eventType,
+      tenantId: tenantId || batch.tenantId || null,
+      batchDetailId,
+      queuedBy: batch.queuedBy,
+      createdBy: batch.createdBy,
+      batchName: batch.description || "",
+      referenceNumber: batch.referenceNumber || "",
+      description: batch.description || "",
+      payload,
+    });
+  const counts = async () => {
+    const c = await postingCounts(ledgerTenantId, batchDetailId);
+    return { processed: c.posted, failed: c.rejected };
+  };
+  // the batch stops here (never counted as failed rows); kept frozen: failed + marker (+ reconciliation)
+  const stop = async (kind, reason, { interrupted = false } = {}) => {
+    const c = await counts().catch(() => ({ processed: null, failed: null }));
+    const now = new Date();
+    const alert = kind === "integrity" ? "BATCH_INTEGRITY_FAILURE" : kind === "ids" ? "BATCH_PAYMENT_IDS_INVALID" : "BATCH_PROCESSING_INTERRUPTED";
+    const r = await BatchDetail.updateOne(owned, {
+      $set: {
+        batchStatus: "failed",
+        processingFailedAt: now,
+        processingCompletedAt: now,
+        ...(interrupted ? { processingInterruptedAt: now } : {}),
+        processingFailureReason: `${alert}: ${reason}`,
+        // nothing was posted when the payment ids are refused before posting
+        requiresReconciliation: kind !== "ids",
+        totalTransactions,
+        ...(c.processed != null ? { processedTransactions: c.processed, failedTransactions: c.failed } : {}),
+      },
+    });
+    if (r.matchedCount !== 1) {
+      logger.warn({ batchDetailId, claimId }, "[BatchProcessJob] claim lost before the stop was recorded");
+      return { success: false, interrupted: true, message: reason, processed: c.processed ?? 0, failed: c.failed ?? 0 };
+    }
+    logger.error({ alert, batchDetailId, tenantId: ledgerTenantId, claimId, reason }, "[BatchProcessJob] batch stopped");
+    await event("batch.process.completed.v1", {
+      status: "failed",
+      processedTransactions: c.processed ?? 0,
+      failedTransactions: c.failed ?? 0,
+      totalTransactions,
+      message: `${alert}: ${reason}`,
+    });
+    return { success: false, code: alert, message: reason, processed: c.processed ?? 0, failed: c.failed ?? 0 };
+  };
 
-  if (alreadyClaimed) {
-    await BatchDetail.updateOne(
-      owned,
-      {
-        $set: {
-          processingStartedAt: new Date(),
-          processingCompletedAt: null,
-        },
-      }
+  // Protocol 2 (permanent posting protection): a batch whose processing never began under the old
+  // protocol is processed under protocol 2; an old-protocol batch that already began posting stays frozen.
+  if (batch.postingProtocol !== BATCH_POSTING_PROTOCOL) {
+    const up = await BatchDetail.updateOne(
+      { ...owned, postingStartedAt: null, "postingRefs.0": { $exists: false } },
+      { $set: { postingProtocol: BATCH_POSTING_PROTOCOL } }
     );
+    if (up.matchedCount !== 1) {
+      const still = await BatchDetail.exists(owned);
+      if (!still) return { success: false, interrupted: true, message: "claim lost", processed: 0, failed: 0 };
+      return stop("integrity", "posting began under the previous protocol; not continued (legacy batches stay frozen)");
+    }
+    owned.postingProtocol = BATCH_POSTING_PROTOCOL;
+  } else {
+    owned.postingProtocol = BATCH_POSTING_PROTOCOL;
   }
 
-  const paymentDate =
-    batch.paymentDate instanceof Date
-      ? batch.paymentDate
-      : new Date(batch.paymentDate);
+  // every payment carries its own distinct id: it is the posting key
+  const idProblem = checkPaymentIds(batchPayments);
+  if (idProblem) return stop("ids", idProblem);
 
+  // whatever is already posted for this batch must be consistent before anything more is posted
+  const before = await checkBatchPostingIntegrity(batch);
+  if (before.length) return stop("integrity", before.slice(0, 5).join("; "));
+
+  if (alreadyClaimed) {
+    await BatchDetail.updateOne(owned, { $set: { processingStartedAt: new Date(), processingCompletedAt: null } });
+  }
+  const started = await BatchDetail.updateOne(
+    { ...owned, postingStartedAt: null },
+    { $set: { postingStartedAt: new Date(), processingProgressAt: new Date() } }
+  );
+  if (started.matchedCount !== 1 && !(await BatchDetail.exists(owned))) {
+    return { success: false, interrupted: true, message: "claim lost before posting", processed: 0, failed: 0 };
+  }
+
+  const paymentDate = batch.paymentDate instanceof Date ? batch.paymentDate : new Date(batch.paymentDate);
+  const results = [];
+  const errors = [];
   try {
-    for (let offset = 0; offset < batchPayments.length; offset += chunkSize) {
-      const chunk = batchPayments.slice(offset, offset + chunkSize);
-      let result;
-      try {
-        result = await runProcessBatchPayments(
-          paymentDate,
-          chunk,
-          batch.type,
-          {
-            batchName: batch.description || "",
-            referenceNumber: batch.referenceNumber || "",
-            tenantId: ledgerTenantId,
-            userId: batch.createdBy || batch.queuedBy || undefined,
-            batchDetailId: String(batchDetailId),
-            // write-ahead (fence + heartbeat + posting reference in one write, conditional on this run's
-            // claim): every payment's docNo is on the batch before it is posted
-            beforePost: async (ref) => {
-              const now = new Date();
-              const r = await BatchDetail.updateOne(
-                owned,
-                {
-                  $set: { processingProgressAt: now, ...(postingStartedAt ? {} : { postingStartedAt: now }) },
-                  $push: { postingRefs: { ...ref, index: offset + ref.index, claimId, recordedAt: now } },
-                }
-              );
-              if (r.matchedCount !== 1) return false;
-              postingStartedAt = postingStartedAt || now;
-              return true;
-            },
-          }
-        );
-      } catch (err) {
-        const errMsg = err.message || String(err);
-        if (err instanceof BatchClaimLostError) {
-          // classified as interrupted while this run was posting: the classification stands
-          logger.warn({ batchDetailId, claimId }, "[BatchProcessJob] claim lost; posting stopped");
-          return { success: false, interrupted: true, message: errMsg, processed: totalProcessed, failed: totalFailed };
-        }
-        logger.error(
-          { batchDetailId, err: errMsg },
-          "[BatchProcessJob] runProcessBatchPayments failed"
-        );
-        await BatchDetail.updateOne(
-          owned,
-          {
-            $set: {
-              batchStatus: "failed",
-              processingFailedAt: new Date(),
-              processingFailureReason: errMsg,
-              requiresReconciliation: true,
-            },
-          }
-        );
-        return {
-          success: false,
-          message: errMsg,
-          processed: totalProcessed,
-          failed: totalFailed,
-          errors: allErrors.length ? allErrors : undefined,
-        };
-      }
-
-      totalProcessed += result.processed ?? 0;
-      totalFailed += result.failed ?? 0;
-      if (Array.isArray(result.results)) allResults.push(...result.results);
-      if (Array.isArray(result.errors)) allErrors.push(...result.errors);
-
-      await BatchDetail.updateOne(
-        owned,
-        {
-          $set: {
-            totalTransactions,
-            processedTransactions: totalProcessed,
-            failedTransactions: totalFailed,
-          },
-        }
-      );
-
-      await publishBatchProgressEvent({
-        eventType: "batch.process.progress.v1",
-        tenantId: tenantId || batch.tenantId || null,
-        batchDetailId,
-        queuedBy: batch.queuedBy,
-        createdBy: batch.createdBy,
-        batchName: batch.description || "",
-        referenceNumber: batch.referenceNumber || "",
-        description: batch.description || "",
-        payload: {
+    for (let i = 0; i < batchPayments.length; i += 1) {
+      const payment = batchPayments[i];
+      const out = await postBatchPaymentV2({ batch, claimId, payment, index: i, paymentDate });
+      if (out.state === "posted") results.push({ index: i, paymentId: String(payment._id), docNo: out.docNo, replayed: out.replayed });
+      else errors.push({ index: i, paymentId: String(payment._id), membershipNumber: payment?.membershipNumber, reason: out.reason });
+      if ((i + 1) % progressEvery === 0 && i + 1 < batchPayments.length) {
+        const c = await counts();
+        const w = await BatchDetail.updateOne(owned, {
+          $set: { totalTransactions, processedTransactions: c.processed, failedTransactions: c.failed },
+        });
+        if (w.matchedCount !== 1) throw new BatchClaimLostError(batchDetailId);
+        await event("batch.process.progress.v1", {
           status: "processing_in_progress",
-          processedTransactions: totalProcessed,
-          failedTransactions: totalFailed,
+          processedTransactions: c.processed,
+          failedTransactions: c.failed,
           totalTransactions,
-        },
-      });
-    }
-
-    const completed = await BatchDetail.updateOne(
-      owned,
-      {
-        $set: {
-          batchStatus: "processed",
-          processingCompletedAt: new Date(),
-          totalTransactions,
-          processedTransactions: totalProcessed,
-          failedTransactions: totalFailed,
-        },
+        });
       }
-    );
-    if (completed.matchedCount !== 1) {
-      // classified as interrupted before completion was recorded: the classification stands
-      logger.warn({ batchDetailId, claimId }, "[BatchProcessJob] claim lost before completion was recorded");
-      return { success: false, interrupted: true, message: "Batch was classified as interrupted before its completion was recorded", processed: totalProcessed, failed: totalFailed };
     }
 
-    await publishBatchProgressEvent({
-      eventType: "batch.process.completed.v1",
-      tenantId: tenantId || batch.tenantId || null,
-      batchDetailId,
-      queuedBy: batch.queuedBy,
-      createdBy: batch.createdBy,
-      batchName: batch.description || "",
-      referenceNumber: batch.referenceNumber || "",
-      description: batch.description || "",
-      payload: {
-        status: "processed",
-        processedTransactions: totalProcessed,
-        failedTransactions: totalFailed,
-        totalTransactions,
-      },
+    // completion only when every payment has its durable state and the batch reconciles with the ledger
+    const c = await counts();
+    if (c.processed + c.failed !== totalTransactions) {
+      throw new BatchIntegrityError(`${c.processed} posted + ${c.failed} rejected does not equal ${totalTransactions} payments`);
+    }
+    const afterCheck = await checkBatchPostingIntegrity(batch);
+    if (afterCheck.length) throw new BatchIntegrityError(afterCheck.slice(0, 5).join("; "));
+    const completed = await BatchDetail.updateOne(owned, {
+    $set: {
+      batchStatus: "processed",
+      processingCompletedAt: new Date(),
+      totalTransactions,
+      processedTransactions: c.processed,
+      failedTransactions: c.failed,
+    },
+  });
+    if (completed.matchedCount !== 1) {
+      logger.warn({ batchDetailId, claimId }, "[BatchProcessJob] claim lost before completion was recorded");
+      return { success: false, interrupted: true, message: "Batch was classified as interrupted before its completion was recorded", ...c };
+    }
+    await event("batch.process.completed.v1", {
+      status: "processed",
+      processedTransactions: c.processed,
+      failedTransactions: c.failed,
+      totalTransactions,
     });
-
     return {
       success: true,
-      processed: totalProcessed,
-      failed: totalFailed,
-      results: allResults,
-      errors: allErrors.length ? allErrors : undefined,
+      processed: c.processed,
+      failed: c.failed,
+      results,
+      errors: errors.length ? errors : undefined,
     };
-  } catch (error) {
-    const errMsg = error.message || String(error);
-    logger.error({ batchDetailId, err: errMsg }, "[BatchProcessJob] error");
-    await BatchDetail.updateOne(
-      owned,
-      {
-        $set: {
-          batchStatus: "failed",
-          processingFailedAt: new Date(),
-          processingFailureReason: errMsg,
-          requiresReconciliation: true,
-          processingCompletedAt: new Date(),
-          totalTransactions,
-          processedTransactions: totalProcessed,
-          failedTransactions: totalFailed,
-        },
-      }
-    );
-
-    await publishBatchProgressEvent({
-      eventType: "batch.process.completed.v1",
-      tenantId: tenantId || batch.tenantId || null,
-      batchDetailId,
-      queuedBy: batch.queuedBy,
-      createdBy: batch.createdBy,
-      batchName: batch.description || "",
-      referenceNumber: batch.referenceNumber || "",
-      description: batch.description || "",
-      payload: {
-        status: "failed",
-        processedTransactions: totalProcessed,
-        failedTransactions: totalFailed,
-        totalTransactions,
-        message: errMsg,
-      },
-    });
-    return {
-      success: false,
-      message: errMsg,
-      processed: totalProcessed,
-      failed: totalFailed,
-      errors: allErrors.length ? allErrors : undefined,
-    };
+  } catch (err) {
+    if (err instanceof BatchClaimLostError) {
+      logger.warn({ batchDetailId, claimId }, "[BatchProcessJob] claim lost; posting stopped");
+      const c = await counts().catch(() => ({ processed: 0, failed: 0 }));
+      return { success: false, interrupted: true, message: err.message, ...c };
+    }
+    if (err instanceof BatchIntegrityError) return stop("integrity", err.message);
+    return stop("interrupted", err?.message || String(err), { interrupted: true });
   }
 }

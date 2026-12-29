@@ -24,7 +24,6 @@ import { notifyMemberFinanceUpdated } from "../services/memberFinanceRealtimeNot
 import { notifyMemberPaymentReceiptPosted } from "../services/memberReceiptReminderNotify.service.js";
 import { globalDBLimiter } from "../config/globalLimiter.js";
 import { enqueueOutboxEvent } from "../services/outbox.service.js";
-import { randomUUID } from "crypto";
 import { enrichStripePaymentItems } from "../services/stripe.payment.enrichment.service.js";
 import { attachTxTypesToLedgerItems } from "../helpers/glTransactionTxType.js";
 import { buildMemberReceiptCreditEntries } from "../helpers/paymentReceiptAllocation.js";
@@ -211,8 +210,8 @@ function withoutUndefined(value) {
   return value;
 }
 
-const isDuplicateKeyError = (err) => err?.code === 11000 || /E11000/.test(err?.message || "");
-const isUncertainCommit = (err) =>
+export const isDuplicateKeyError = (err) => err?.code === 11000 || /E11000/.test(err?.message || "");
+export const isUncertainCommit = (err) =>
   Boolean(err?.hasErrorLabel?.("UnknownTransactionCommitResult")) ||
   (Array.isArray(err?.errorLabels) && err.errorLabels.includes("UnknownTransactionCommitResult"));
 
@@ -375,6 +374,9 @@ export async function postBalancedJournal({
   // optional: the caller's own ledger transaction (withLedgerTransaction). The entry, its roll-up and its
   // event are then written in it, so the caller can add its own writes (e.g. a claim fence) atomically.
   session: callerSession = null,
+  // with a caller session: an array that receives this posting's post-commit work (member notifications);
+  // the caller runs it after ITS commit, never before (a rolled-back posting notifies nobody)
+  afterCommit = null,
 }) {
   // Wrap entire function in global DB limiter
   // This ensures all journal operations share the same resource pool
@@ -561,6 +563,10 @@ export async function postBalancedJournal({
       // inside the caller's transaction: its commit (and its handling of an uncertain outcome) decides
       written = await writeInTransaction(callerSession);
       if (written.existing) return written.existing;
+      if (Array.isArray(afterCommit)) {
+        const { txn: t, memberId: m, resolvedTenantId: r } = written;
+        afterCommit.push(() => notifyJournalPosted(t, { memberId: m, tenantId: r }));
+      }
       return labelled(written.txn);
     }
     try {
@@ -577,37 +583,49 @@ export async function postBalancedJournal({
     if (written.existing) return written.existing;
     const { txn, memberId, resolvedTenantId } = written;
 
-    const financeDocTypes = new Set(["Receipt", "Claim", "Refund", "WriteOff"]);
-    if (resolvedTenantId && memberId && financeDocTypes.has(txn.docType)) {
-      notifyMemberFinanceUpdated({
-        tenantId: resolvedTenantId,
-        memberId,
-        docType: txn.docType,
-        docNo: txn.docNo,
-      }).catch(() => {});
-    }
-
-    if (
-      resolvedTenantId &&
-      memberId &&
-      txn.docType === "Receipt" &&
-      txn.entries?.some(
-        (e) =>
-          e.dc === "C" &&
-          e.memberId &&
-          (e.accountCode === "1400" || e.accountCode === "2020")
-      )
-    ) {
-      notifyMemberPaymentReceiptPosted({
-        tenantId: resolvedTenantId,
-        memberId,
-        docNo: txn.docNo,
-        date: txn.date,
-      }).catch(() => {});
-    }
-
+    notifyJournalPosted(txn, { memberId, tenantId: resolvedTenantId });
     return labelled(txn);
   });
+}
+
+
+/**
+ * Member notifications for a committed posting (fire and forget). postBalancedJournal sends them itself;
+ * a caller that posts inside its own transaction (session) calls this after ITS commit.
+ */
+export function notifyJournalPosted(txn, { memberId = null, tenantId = null } = {}) {
+  if (!txn) return;
+  const resolvedTenantId = tenantId || txn.tenantId || null;
+  memberId = memberId || txn.entries?.find((e) => e.memberId)?.memberId || null;
+  const financeDocTypes = new Set(["Receipt", "Claim", "Refund", "WriteOff"]);
+  if (resolvedTenantId && memberId && financeDocTypes.has(txn.docType)) {
+    notifyMemberFinanceUpdated({
+      tenantId: resolvedTenantId,
+      memberId,
+      docType: txn.docType,
+      docNo: txn.docNo,
+    }).catch(() => {});
+  }
+
+  if (
+    resolvedTenantId &&
+    memberId &&
+    txn.docType === "Receipt" &&
+    txn.entries?.some(
+      (e) =>
+        e.dc === "C" &&
+        e.memberId &&
+        (e.accountCode === "1400" || e.accountCode === "2020")
+    )
+  ) {
+    notifyMemberPaymentReceiptPosted({
+      tenantId: resolvedTenantId,
+      memberId,
+      docNo: txn.docNo,
+      date: txn.date,
+    }).catch(() => {});
+  }
+
 }
 
 // add a friendly label in the response
@@ -985,7 +1003,7 @@ export async function receipt(req, res, next) {
   }
 }
 
-function resolveBatchClearingCode(batchType) {
+export function resolveBatchClearingCode(batchType) {
   const normalized = String(batchType || "")
     .trim()
     .toLowerCase();
@@ -1005,147 +1023,9 @@ export class BatchClaimLostError extends Error {
   }
 }
 
-/**
- * Process batch payments with clearing account mapping by batch type.
- * - deduction => 1230
- * - standing order => 1240
- */
-export async function runProcessBatchPayments(
-  paymentDate,
-  batchPayments,
-  batchType,
-  options = {}
-) {
-  const userId =
-    options?.userId != null && String(options.userId).trim() !== ""
-      ? String(options.userId).trim()
-      : undefined;
-  const batchName =
-    typeof options.batchName === "string" ? options.batchName.trim() : "";
-  const referenceNumber =
-    typeof options.referenceNumber === "string"
-      ? options.referenceNumber.trim()
-      : "";
-  const tenantId = requireTenantId(options?.tenantId);
-  const batchDetailId =
-    options?.batchDetailId != null && String(options.batchDetailId).trim() !== ""
-      ? String(options.batchDetailId).trim()
-      : undefined;
-
-  if (!batchPayments || !Array.isArray(batchPayments) || batchPayments.length === 0) {
-    throw AppError.badRequest("batchPayments array is required and must not be empty", {
-      batchPayments: batchPayments ?? "missing",
-    });
-  }
-
-  const date =
-    paymentDate instanceof Date ? paymentDate : new Date(paymentDate);
-  if (Number.isNaN(date.getTime())) {
-    throw AppError.badRequest("paymentDate must be a valid date", { paymentDate });
-  }
-
-  const clearingCode = resolveBatchClearingCode(batchType);
-  const results = [];
-  const errors = [];
-  // Interrupted-processing containment (P0, 2026-12-29): optional write-ahead hook of the batch job.
-  // beforePost(ref) records the payment's reference (with the docNo it is about to be posted under) before
-  // the post, conditionally on the job's claim, and returns false when the claim is gone (classified as
-  // interrupted): posting stops before that payment. Callers without the hook are unchanged.
-  const beforePost = typeof options.beforePost === "function" ? options.beforePost : null;
-
-  for (let i = 0; i < batchPayments.length; i++) {
-    const row = batchPayments[i];
-    const membershipNumber = row?.membershipNumber ?? row?.fileRow?.membershipNumber;
-    const amount = row?.fileRow?.valueForPeriodSelected ?? row?.valueForPeriodSelected;
-    const rowIndex = row?.fileRow?.rowIndex ?? row?.rowIndex ?? i + 1;
-
-    if (!membershipNumber) {
-      errors.push({ index: i, reason: "membershipNumber missing" });
-      continue;
-    }
-    if (amount == null || Number(amount) <= 0) {
-      errors.push({
-        index: i,
-        membershipNumber,
-        reason: "valueForPeriodSelected missing or not positive",
-      });
-      continue;
-    }
-
-    const amountNum = Number(amount);
-    const creditLines = await buildMemberReceiptCreditEntries(
-      String(membershipNumber),
-      amountNum,
-      date,
-      { tenantId },
-    );
-    const lines = [
-      { accountCode: clearingCode, dc: "D", amount: amountNum },
-      ...creditLines,
-    ];
-
-    const docNo = `batch-${randomUUID()}`;
-    if (beforePost) {
-      const ok = await beforePost({
-        index: i,
-        rowIndex,
-        membershipNumber: String(membershipNumber),
-        amount: amountNum,
-        docNo,
-      });
-      if (!ok) throw new BatchClaimLostError(batchDetailId);
-    }
-    try {
-      const memoParts = [];
-      if (batchName) memoParts.push(`Batch: ${batchName}`);
-      if (referenceNumber) memoParts.push(`Ref: ${referenceNumber}`);
-      memoParts.push(`Member: ${String(membershipNumber)} Row: ${rowIndex}`);
-
-      const txn = await postBalancedJournal({
-        date,
-        userId,
-        tenantId,
-        profileId: row?.profileId ? String(row.profileId) : undefined,
-        docType: "Receipt",
-        docNo,
-        memo: memoParts.join(" | "),
-        lines,
-        operation: "batch_payment",
-        paymentMethod: paymentMethodFromBatchType(batchType),
-        batchType,
-        batchName: batchName || undefined,
-        batchDetailId,
-        settlement: {
-          provider: "batch",
-          status: "PENDING",
-        },
-      });
-      results.push({
-        index: i,
-        rowIndex,
-        membershipNumber,
-        amount: amountNum,
-        clearingCode,
-        docNo: txn.docNo,
-        id: txn._id,
-      });
-    } catch (err) {
-      errors.push({
-        index: i,
-        rowIndex,
-        membershipNumber,
-        reason: err.message || "postBalancedJournal failed",
-      });
-    }
-  }
-
-  return {
-    processed: results.length,
-    failed: errors.length,
-    results,
-    errors: errors.length ? errors : undefined,
-  };
-}
+// Batch payments are posted only by the batch job, under protocol 2 (services/batch.posting.v2.service.js):
+// one transaction per payment with its claim fence, durable posting state and a deterministic docNo. The
+// former runProcessBatchPayments (random docNo, optional fence) was removed with protocol 2 (2026-12-29).
 
 /** YYYY-MM-DD for journal header date, or null if invalid. */
 function journalIsoDateFromValue(value) {
