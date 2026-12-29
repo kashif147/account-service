@@ -42,6 +42,10 @@ Recovery visibility (Option B, 2026-12-29): new Manual Payment entries carry `ad
 tenant-scoped) lists a batch's Manual Payment entries newest first (member, amountCents, when, by whom,
 `addedByMe`; never the key), and `GET /batch-details?mine=1&summary=1` lists the caller's own batches
 without their payment rows (Create Batch Payment's recent batches).
+Only a batch that is still pending takes a payment (`PENDING_BATCH`: case-insensitive "pending", or
+no status), checked in the push's own filter; a queued, processing or processed batch answers 409
+`BATCH_NOT_PENDING` and retires this request's own claim (`keyOutcome.released`, definitive for the
+CRM), while a same-key retry of a payment added before the batch moved on is still a replay.
 Remaining window: such a pulled payment exists for the milliseconds between its push and its pull. The HTTP
 server listens before `connectDB` ends, so the handler fails closed: until the unique index is
 confirmed (`ensureIdempotencyIndexes()`, also retried on demand) it returns 503
@@ -82,6 +86,11 @@ The first request's own answer for a failed import is 201 with `code: "BATCH_IMP
 `data.fileImportStatus: "failed"` (the CRM keeps the key, so submitting again re-runs the import).
 A batch whose import is `importing` or `failed` is never queued for processing
 (`POST /batch-details/process/:id`: 409 `BATCH_IMPORT_INCOMPLETE`, also checked in the queue
-update's filter); batches created before the fix carry no status and are unaffected. Recovery: the
+update's filter); batches created before the fix carry no status and are unaffected. Queueing is also a
+compare-and-set on the `batchStatus` the request read (P0, 2026-12-29): batch GL posting has no
+per-payment duplicate guard (random `docNo`), so of concurrent process requests only one queues, and a
+request overtaken by the job (claimed or processed since its read) gets 400 `BATCH_ALREADY_QUEUED`
+and queues nothing. Known gap (separate, not fixed): re-processing a batch whose processing `failed`
+part-way posts its already-posted payments again. Recovery: the
 creating request again (same tab), or delete the pending batch and create it again. Matrix:
 `src/tests/batchCreateDuplicate.test.mjs` and `manualPaymentIdempotencyGate.test.mjs`.

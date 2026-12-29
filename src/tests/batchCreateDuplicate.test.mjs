@@ -511,3 +511,98 @@ test("concurrent creation retries, Manual Payment entries and processing request
   assert.equal(out.failed, 0, JSON.stringify(out.errors));
   assert.equal(out.results.length, after.batchPayments.length);
 });
+
+// ---- a batch is queued for processing at most once (P0, 2026-12-29): posting has no per-payment
+// duplicate guard, so a second job would post every payment again
+test("concurrent process requests: exactly one queues (202), the others 400 BATCH_ALREADY_QUEUED", { skip }, async () => {
+  const r1 = await create(fields({ referenceNumber: "BR-QONCE", idempotencyKey: key("qonce") }), { file: oneRow() });
+  const rs = await Promise.all([1, 2, 3, 4, 5, 6].map(() => processBatch(r1.id)));
+  assert.equal(rs.filter((r) => r.status === 202).length, 1, JSON.stringify(rs));
+  assert.ok(rs.filter((r) => r.status !== 202).every((r) => r.status === 400), JSON.stringify(rs));
+  assert.equal((await BatchDetail.findOne({ _id: r1.id, tenantId: TA }).lean()).batchStatus, "queued");
+});
+
+test("a process request overtaken by the job (the batch was claimed after it was read) does not queue it again", { skip }, async () => {
+  const r1 = await create(fields({ referenceNumber: "BR-QOVERTAKEN", idempotencyKey: key("qovertaken") }), { file: oneRow() });
+  const original = BatchDetail.updateOne;
+  BatchDetail.updateOne = async function (filter, update, ...rest) {
+    if (update?.$set?.batchStatus === "queued") {
+      // the job claims the batch between this request's read and its queue update
+      await BatchDetail.collection.updateOne({ _id: new mongoose.Types.ObjectId(r1.id) }, { $set: { batchStatus: "processing_in_progress", processedTransactions: 1 } });
+    }
+    return original.call(this, filter, update, ...rest);
+  };
+  let p;
+  try { p = await processBatch(r1.id); } finally { BatchDetail.updateOne = original; }
+  assert.deepEqual([p.status, p.json?.code, p.json?.batchStatus], [400, "BATCH_ALREADY_QUEUED", "processing_in_progress"], JSON.stringify(p.json));
+  const after = await BatchDetail.findOne({ _id: r1.id, tenantId: TA }).lean();
+  assert.deepEqual([after.batchStatus, after.processedTransactions], ["processing_in_progress", 1]);
+});
+
+test("a batch whose processing failed can still be queued again (unchanged), once", { skip }, async () => {
+  const r1 = await create(fields({ referenceNumber: "BR-QFAILED", idempotencyKey: key("qfailed") }), { file: oneRow() });
+  await BatchDetail.updateOne({ _id: r1.id, tenantId: TA }, { $set: { batchStatus: "failed" } });
+  const rs = await Promise.all([1, 2, 3].map(() => processBatch(r1.id)));
+  assert.equal(rs.filter((r) => r.status === 202).length, 1, JSON.stringify(rs));
+});
+
+// Duplicate delivery (owner condition on #55, 2026-12-29): the job is started by the cron and by the
+// batch.process.requested consumer; a duplicated or redelivered request must not post twice. The job
+// claims the batch with one conditional update (queued -> processing_in_progress), so of concurrent
+// runs exactly one posts, and a run after completion posts nothing.
+const { runBatchProcessing } = await import("../services/batch.process.job.service.js");
+const batchGl = (ref) => GL.countDocuments({ tenantId: TA, memo: { $regex: `Ref: ${ref}( |$)` } });
+
+test("duplicate delivery: concurrent and repeated runs of one queued batch post its payments once", { skip }, async () => {
+  const r1 = await create(fields({ referenceNumber: "BR-DUPRUN", idempotencyKey: key("duprun") }), { file: oneRow() });
+  assert.equal((await processBatch(r1.id)).status, 202);
+  const runs = await Promise.all([1, 2, 3, 4].map(() => runBatchProcessing(r1.id, TA, {})));
+  assert.equal(runs.filter((r) => r.success && r.processed > 0).length, 1, JSON.stringify(runs));
+  const after = await BatchDetail.findOne({ _id: r1.id, tenantId: TA }).lean();
+  assert.equal(after.batchStatus, "processed");
+  assert.equal(await batchGl("BR-DUPRUN"), after.batchPayments.length);
+  // redelivered after completion: nothing posted
+  const again = await runBatchProcessing(r1.id, TA, {});
+  assert.deepEqual([again.success, again.processed], [true, 0]);
+  assert.equal(await batchGl("BR-DUPRUN"), after.batchPayments.length);
+  // and it cannot be queued again
+  assert.equal((await processBatch(r1.id)).status, 400);
+});
+
+test("a queued request survives a restart: it is state in the database, claimed by the next run", { skip }, async () => {
+  const r1 = await create(fields({ referenceNumber: "BR-RESTART-Q", idempotencyKey: key("restart-queued") }), { file: oneRow() });
+  assert.ok(r1.id, r1.text);
+  assert.equal((await processBatch(r1.id)).status, 202);
+  // nothing in memory: a fresh read of the batch is all the next run (cron or consumer) needs
+  assert.equal((await BatchDetail.findOne({ _id: r1.id, tenantId: TA }).lean()).batchStatus, "queued");
+  const run = await runBatchProcessing(r1.id, TA, {});
+  assert.equal(run.success, true, JSON.stringify(run));
+  assert.equal(await batchGl("BR-RESTART-Q"), 1);
+});
+
+// Pending-batch check at the database update (owner condition on #54, 2026-12-29): Manual Payment
+// entries racing a processing request either land before the batch is queued (and are processed with
+// it) or are refused; none is lost or added to a queued batch afterwards.
+test("concurrent Manual Payment entries and a processing request: every accepted entry is in the batch the job posts; the rest are refused BATCH_NOT_PENDING", { skip }, async () => {
+  const ref = "BR-RACE-MP";
+  const r1 = await create(fields({ referenceNumber: ref, idempotencyKey: key("race-mp") }), { file: oneRow() });
+  const ops = [
+    ...[1, 2, 3, 4, 5].map((n) => addManual(r1.id, ref, key(`race-mp-${n}`)).then((r) => ({ kind: "manual", n, status: r.status, code: r.json?.code }))),
+    processBatch(r1.id).then((r) => ({ kind: "process", status: r.status })),
+  ];
+  const rs = await Promise.all(ops);
+  assert.equal(rs.find((r) => r.kind === "process").status, 202, JSON.stringify(rs));
+  const manual = rs.filter((r) => r.kind === "manual");
+  assert.ok(manual.every((r) => r.status === 200 || (r.status === 409 && r.code === "BATCH_NOT_PENDING")), JSON.stringify(rs));
+  const accepted = manual.filter((r) => r.status === 200).map((r) => key(`race-mp-${r.n}`)).sort();
+  const queued = await BatchDetail.findOne({ _id: r1.id, tenantId: TA }).lean();
+  assert.equal(queued.batchStatus, "queued");
+  assert.deepEqual(queued.batchPayments.filter((p) => p.idempotencyKey).map((p) => p.idempotencyKey).sort(), accepted);
+  // the job posts exactly the batch's payments, accepted entries included
+  const run = await runBatchProcessing(r1.id, TA, {});
+  assert.equal(run.success, true, JSON.stringify(run));
+  assert.equal(await batchGl(ref), queued.batchPayments.length);
+  // after queueing, every new entry is refused at the update
+  const late = await addManual(r1.id, ref, key("race-mp-late"));
+  assert.deepEqual([late.status, late.json?.code], [409, "BATCH_NOT_PENDING"]);
+});
