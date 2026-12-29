@@ -80,7 +80,9 @@ const BatchDetailSchema = new mongoose.Schema(
     processingInterruptedAt: { type: Date, default: null },
     // a failed batch whose ledger entries finance has to review (never cleared automatically)
     requiresReconciliation: { type: Boolean, default: false },
-    // one entry per posted payment, written as it is posted: the references finance reconciles with
+    // written ahead: one entry per payment, with the docNo it is posted under, recorded (conditionally on
+    // the claim) BEFORE it is posted. Whether it reached the ledger is looked up by docNo (the
+    // classification does so); these are the references finance reconciles with.
     postingRefs: {
       type: [
         {
@@ -90,11 +92,8 @@ const BatchDetailSchema = new mongoose.Schema(
           membershipNumber: String,
           amount: Number,
           docNo: String,
-          glTransactionId: String,
-          postedAt: Date,
           claimId: String,
-          // posted by a worker after its batch had been classified as interrupted (the one in flight)
-          afterInterruption: Boolean,
+          recordedAt: Date,
         },
       ],
       default: undefined,

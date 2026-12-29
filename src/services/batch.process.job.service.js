@@ -195,6 +195,7 @@ export async function runBatchProcessing(
   }
 
   const chunkSize = Math.max(1, PROCESS_BATCH_CHUNK_SIZE);
+  let postingStartedAt = null;
   const allResults = [];
   const allErrors = [];
   let totalProcessed = 0;
@@ -233,16 +234,20 @@ export async function runBatchProcessing(
             tenantId: ledgerTenantId,
             userId: batch.createdBy || batch.queuedBy || undefined,
             batchDetailId: String(batchDetailId),
-            // fence + heartbeat + durable posting reference, all conditional on this run's claim
-            beforeFirstPost: async () =>
-              (await BatchDetail.updateOne(owned, { $set: { postingStartedAt: new Date(), processingProgressAt: new Date() } })).matchedCount === 1,
-            onPosted: async (ref) => {
-              const entry = { ...ref, index: offset + ref.index, claimId };
-              const r = await BatchDetail.updateOne(owned, { $set: { processingProgressAt: new Date() }, $push: { postingRefs: entry } });
-              if (r.matchedCount === 1) return true;
-              // the claim is gone: record the payment that was in flight, leave the status alone
-              await BatchDetail.updateOne({ _id: batchDetailId }, { $push: { postingRefs: { ...entry, afterInterruption: true } } });
-              return false;
+            // write-ahead (fence + heartbeat + posting reference in one write, conditional on this run's
+            // claim): every payment's docNo is on the batch before it is posted
+            beforePost: async (ref) => {
+              const now = new Date();
+              const r = await BatchDetail.updateOne(
+                owned,
+                {
+                  $set: { processingProgressAt: now, ...(postingStartedAt ? {} : { postingStartedAt: now }) },
+                  $push: { postingRefs: { ...ref, index: offset + ref.index, claimId, recordedAt: now } },
+                }
+              );
+              if (r.matchedCount !== 1) return false;
+              postingStartedAt = postingStartedAt || now;
+              return true;
             },
           }
         );

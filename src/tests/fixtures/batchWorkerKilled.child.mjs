@@ -2,7 +2,9 @@
 // It runs the real cron tick (claim + worker) against the test's throwaway mongod and kills itself with
 // SIGKILL at one point, as a service restart would: no catch block, no finally, nothing written after.
 //   KILL_AT=before-posting   the batch is claimed; killed just before the first payment is posted
-//   KILL_AT=during-posting   the first payment is posted and recorded; killed as the second one starts
+//   KILL_AT=after-ledger-write  killed right after the first payment's ledger entry is written (before
+//                            its balance roll-up, its event and the next payment)
+//   KILL_AT=during-posting   the first payment is posted; the second is recorded, killed as it is posted
 //   KILL_AT=after-posting    every payment is posted and recorded; killed before completion is written
 // Env: CHILD_DB_URL (throwaway mongod only). No broker: publishing is a no-op here.
 import mongoose from "mongoose";
@@ -28,13 +30,15 @@ BatchDetail.updateOne = function (filter, update, ...rest) {
   if (KILL_AT === "after-posting" && set.batchStatus === "processed") die();
   return realUpdateOne(filter, update, ...rest);
 };
-if (KILL_AT === "during-posting") {
+if (KILL_AT === "during-posting" || KILL_AT === "after-ledger-write") {
   const realCreate = GL.create.bind(GL);
   let n = 0;
   GL.create = async (...args) => {
     n += 1;
-    if (n === 2) die();
-    return realCreate(...args);
+    if (KILL_AT === "during-posting" && n === 2) die();
+    const out = await realCreate(...args);
+    if (KILL_AT === "after-ledger-write" && n === 1) die();
+    return out;
   };
 }
 

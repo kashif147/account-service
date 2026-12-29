@@ -6,12 +6,14 @@
 // Such a batch is classified as interrupted, by one conditional update on the claim and progress it was
 // read with (so a worker that just made progress, or a second classifier, cannot race it):
 //   failed + processingFailedAt (never processed again, never deleted: see batch.detail.controller.js)
-//   + requiresReconciliation + the reason + its posting references (already recorded per payment).
-// It is never resumed: resuming would post its payments again. A worker that is still alive finds its
-// claim gone at its next write and stops; at most the payment it was posting lands, and its reference
-// is recorded (afterInterruption). A worker that makes progress is never classified, however long the
+//   + requiresReconciliation + the reason + its posting references.
+// It is never resumed: resuming would post its payments again. Every payment's docNo is written on the
+// batch BEFORE it is posted (write-ahead, conditional on the claim), so the reason says how many recorded
+// payments reached the ledger. A worker that is still alive finds its claim gone at its next write and
+// stops before its next payment (at most the one it was already posting lands, and it is recorded). A worker that makes progress is never classified, however long the
 // batch takes. Batches queued behind it then proceed (the cron waits only for a batch in progress).
 import BatchDetail from "../models/batch.detail.model.js";
+import GLTransaction from "../models/glTransaction.model.js";
 import logger from "../config/logger.js";
 import { publishBatchProgressEvent } from "./batch.process.job.service.js";
 
@@ -38,9 +40,15 @@ export async function recoverInterruptedBatches({ now = new Date(), leaseMs = ba
   for (const b of candidates) {
     const last = lastProgress(b);
     if (last && now.getTime() - new Date(last).getTime() <= leaseMs) continue; // still making progress
-    const postedCount = Array.isArray(b.postingRefs) ? b.postingRefs.length : 0;
+    const refs = Array.isArray(b.postingRefs) ? b.postingRefs : [];
+    const recordedCount = refs.length;
+    // which of the recorded (written-ahead) payments reached the ledger
+    let postedCount = 0;
+    if (recordedCount && b.tenantId) {
+      postedCount = await GLTransaction.countDocuments({ tenantId: String(b.tenantId), docNo: { $in: refs.map((r) => r.docNo).filter(Boolean) } });
+    }
     const stage = !b.postingStartedAt ? "before posting" : "after posting began";
-    const reason = `Interrupted ${stage}: no processing progress for more than ${Math.round(leaseMs / 1000)} s (the service restarted or the worker stopped). ${postedCount} payment(s) recorded as posted. Not resumed; the batch's ledger entries need reconciliation.`;
+    const reason = `Interrupted ${stage}: no processing progress for more than ${Math.round(leaseMs / 1000)} s (the service restarted or the worker stopped). ${recordedCount} payment(s) recorded before posting, ${postedCount} of them found in the ledger. Not resumed; the batch's ledger entries need reconciliation.`;
     const r = await BatchDetail.updateOne(
       {
         _id: b._id,
@@ -68,6 +76,7 @@ export async function recoverInterruptedBatches({ now = new Date(), leaseMs = ba
       claimId: b.processingClaimId ?? null,
       stage,
       postingStarted: Boolean(b.postingStartedAt),
+      recordedCount,
       postedCount,
       processedTransactions: b.processedTransactions ?? 0,
       totalTransactions: b.totalTransactions ?? 0,

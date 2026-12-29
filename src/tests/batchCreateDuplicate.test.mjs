@@ -806,8 +806,13 @@ async function withLease(ms, fn) {
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-for (const [killAt, postedBefore] of [["before-posting", 0], ["during-posting", 1], ["after-posting", 3]]) {
-  test(`restart ${killAt.replace("-", " ")}: classified failed + requires reconciliation, never resumed, references kept; the next batch proceeds`, { skip }, async () => {
+for (const [killAt, recorded, posted] of [
+  ["before-posting", 0, 0],
+  ["after-ledger-write", 1, 1],
+  ["during-posting", 2, 1],
+  ["after-posting", 3, 3],
+]) {
+  test(`restart ${killAt.replace(/-/g, " ")}: classified failed + requires reconciliation, never resumed, every ledger entry's docNo on the batch; the next batch proceeds`, { skip }, async () => {
     await settleOtherBatches();
     const ref = `BR-KILL-${killAt.toUpperCase()}`;
     const id = await batchOf(ref, `kill-${killAt}`, 2); // 3 payments
@@ -817,15 +822,19 @@ for (const [killAt, postedBefore] of [["before-posting", 0], ["during-posting", 
     const dead = await BatchDetail.findOne({ _id: id, tenantId: TA }).lean();
     assert.equal(dead.batchStatus, "processing_in_progress");
     assert.ok(dead.processingClaimId);
-    assert.equal(await batchGl(ref), postedBefore);
-    assert.equal((dead.postingRefs || []).length, postedBefore, "every posted payment was recorded as it was posted: " + JSON.stringify({ refs: dead.postingRefs, ps: dead.postingStartedAt, prog: dead.processingProgressAt, claim: dead.processingClaimId, err: out.err.slice(-600) }));
+    assert.equal(await batchGl(ref), posted);
+    assert.equal((dead.postingRefs || []).length, recorded, "written ahead: " + JSON.stringify({ refs: dead.postingRefs, err: out.err.slice(-400) }));
+    // write-ahead: every ledger entry of this batch has its docNo recorded on the batch
+    const entries = await GL.find({ tenantId: TA, memo: { $regex: `Ref: ${ref}( |$)` } }).select("docNo").lean();
+    const recordedDocNos = new Set((dead.postingRefs || []).map((r) => r.docNo));
+    assert.ok(entries.every((e) => recordedDocNos.has(e.docNo)), "a ledger entry without its reference");
 
     // an independent batch queued behind the stranded one
     const nextRef = `BR-AFTER-${killAt.toUpperCase()}`;
     const nextId = await batchOf(nextRef, `after-${killAt}`, 0);
     assert.equal((await processBatch(nextId)).status, 202);
 
-    // within the lease the stranded batch is not classified (it might still be alive), and it blocks
+    // within the lease the stranded batch is not classified (it might still be alive)
     assert.deepEqual(await recoverInterruptedBatches(), []);
     // the restarted service: once there is no progress for longer than the lease, its cron classifies
     // the batch and goes on with the next one
@@ -838,10 +847,10 @@ for (const [killAt, postedBefore] of [["before-posting", 0], ["during-posting", 
     assert.ok(failed.processingFailedAt && failed.processingInterruptedAt);
     assert.equal(failed.requiresReconciliation, true);
     assert.match(failed.processingFailureReason, killAt === "before-posting" ? /before posting/ : /after posting began/);
-    assert.match(failed.processingFailureReason, new RegExp(`${postedBefore} payment\\(s\\) recorded as posted`));
-    assert.equal((failed.postingRefs || []).length, postedBefore);
-    for (const r of failed.postingRefs || []) assert.ok(r.docNo && r.glTransactionId && r.membershipNumber);
-    assert.equal(await batchGl(ref), postedBefore, "never resumed");
+    assert.match(failed.processingFailureReason, new RegExp(`${recorded} payment\\(s\\) recorded before posting, ${posted} of them found in the ledger`));
+    assert.equal((failed.postingRefs || []).length, recorded);
+    for (const r of failed.postingRefs || []) assert.ok(r.docNo && r.membershipNumber && r.claimId);
+    assert.equal(await batchGl(ref), posted, "never resumed");
     assert.equal((await BatchDetail.findOne({ _id: nextId, tenantId: TA }).lean()).batchStatus, "processed");
     assert.equal(await batchGl(nextRef), 1);
 
@@ -849,41 +858,77 @@ for (const [killAt, postedBefore] of [["before-posting", 0], ["during-posting", 
     assert.equal((await processBatch(id)).json?.code, "BATCH_PROCESSING_FAILED");
     assert.equal((await deleteBatch(id)).json?.code, "BATCH_PROCESSING_FAILED");
     await cronTick();
-    assert.equal(await batchGl(ref), postedBefore);
+    assert.equal(await batchGl(ref), posted);
   });
 }
 
-test("a slow worker that keeps posting is never classified as interrupted, however long the batch takes", { skip }, async () => {
+// Deterministic (no timing): each payment's ledger write is held until the test has run the classifier.
+// The batch started an hour ago, but its last progress is recent, so it is never classified.
+test("a worker that keeps posting is never classified, however long ago its batch started", { skip }, async () => {
   await settleOtherBatches();
   const ref = "BR-SLOW";
-  const id = await batchOf(ref, "slow", 3); // 4 payments, 400 ms each, lease 1.5 s: 1.6+ s in all (margin for a loaded machine)
+  const id = await batchOf(ref, "slow", 3); // 4 payments
   assert.equal((await processBatch(id)).status, 202);
   const realCreate = GL.create.bind(GL);
+  const arrivals = [];
+  const releases = [];
   GL.create = async (...a) => {
-    await sleep(400);
+    await new Promise((release) => {
+      releases.push(release);
+      arrivals.shift()?.();
+    });
     return realCreate(...a);
   };
-  let classified = [];
+  const arrived = () => new Promise((r) => arrivals.push(r));
+  const leaseMs = 60 * 1000;
   try {
-    await withLease(1500, async () => {
-      const run = cronTick();
-      let done = false;
-      run.then(() => (done = true));
-      while (!done) {
-        classified = classified.concat(await recoverInterruptedBatches());
-        await sleep(40);
+    let next = arrived();
+    const run = cronTick();
+    for (let k = 0; k < 4; k += 1) {
+      await next;
+      if (k === 0) {
+        await BatchDetail.updateOne({ _id: id, tenantId: TA }, { $set: { processingStartedAt: new Date(Date.now() - 3600 * 1000) } });
       }
-      await run;
-    });
+      const b = await BatchDetail.findOne({ _id: id, tenantId: TA }).lean();
+      // just within the lease of its last progress (an hour after it started)
+      const justWithin = new Date(new Date(b.processingProgressAt).getTime() + leaseMs - 1);
+      assert.deepEqual(await recoverInterruptedBatches({ now: justWithin, leaseMs }), [], `payment ${k + 1}`);
+      next = arrived();
+      releases.shift()();
+    }
+    await run;
   } finally {
     GL.create = realCreate;
   }
-  assert.deepEqual(classified, []);
   const b = await BatchDetail.findOne({ _id: id, tenantId: TA }).lean();
   assert.equal(b.batchStatus, "processed");
   assert.equal(await batchGl(ref), 4);
   assert.equal(b.postingRefs.length, 4);
   assert.equal(b.requiresReconciliation, false);
+});
+
+test("a journal event that fails to publish after the ledger write: the payment's reference is already on the batch, and the worker still makes progress", { skip }, async () => {
+  await settleOtherBatches();
+  const { publisher } = await import("../rabbitMQ/index.js");
+  const ref = "BR-PUBFAIL";
+  const id = await batchOf(ref, "pubfail", 2); // 3 payments
+  assert.equal((await processBatch(id)).status, 202);
+  const realPublish = publisher.publish;
+  publisher.publish = async () => {
+    throw new Error("simulated broker failure");
+  };
+  try {
+    await cronTick();
+  } finally {
+    publisher.publish = realPublish;
+  }
+  const b = await BatchDetail.findOne({ _id: id, tenantId: TA }).lean();
+  const entries = await GL.find({ tenantId: TA, memo: { $regex: `Ref: ${ref}( |$)` } }).select("docNo").lean();
+  assert.equal(entries.length, 3, "the ledger entries were written");
+  assert.deepEqual(new Set(entries.map((e) => e.docNo)), new Set(b.postingRefs.map((r) => r.docNo)), "each one's docNo is on the batch");
+  // pre-existing, recorded for the permanent fix: such a row is reported failed although its entry exists
+  assert.equal(b.batchStatus, "processed");
+  assert.equal(b.failedTransactions, 3);
 });
 
 test("a hung worker is classified; when it wakes it posts at most the payment in flight, recorded, and cannot overwrite the outcome", { skip }, async () => {
@@ -913,7 +958,6 @@ test("a hung worker is classified; when it wakes it posts at most the payment in
     assert.equal(await batchGl(ref), 1);
     const nextId = await batchOf(nextRef, "after-hung", 0);
     assert.equal((await processBatch(nextId)).status, 202);
-    const logged = [];
     await withLease(30, async () => {
       await sleep(60);
       // the same service's next tick: classifies the hung batch, then runs the next one
@@ -922,6 +966,7 @@ test("a hung worker is classified; when it wakes it posts at most the payment in
     const failed = await BatchDetail.findOne({ _id: id, tenantId: TA }).lean();
     assert.equal(failed.batchStatus, "failed");
     assert.equal(failed.requiresReconciliation, true);
+    assert.match(failed.processingFailureReason, /2 payment\(s\) recorded before posting, 1 of them found in the ledger/);
     assert.equal((await BatchDetail.findOne({ _id: nextId, tenantId: TA }).lean()).batchStatus, "processed", "the queue was not blocked");
     assert.equal(await batchGl(nextRef), 1);
     // the hung worker wakes
@@ -933,8 +978,8 @@ test("a hung worker is classified; when it wakes it posts at most the payment in
   const after = await BatchDetail.findOne({ _id: id, tenantId: TA }).lean();
   assert.equal(after.batchStatus, "failed", "the late worker did not overwrite the classification");
   assert.equal(await batchGl(ref), 2, "only the payment in flight posted; the third never did");
-  assert.deepEqual(after.postingRefs.map((r) => Boolean(r.afterInterruption)), [false, true]);
-  assert.equal(after.processedTransactions, 0, "progress counters were not overwritten either");
+  assert.equal(after.postingRefs.length, 2, "the third was never recorded either: the worker stopped before it");
+  assert.equal(after.processedTransactions, 0, "progress counters were not overwritten");
 });
 
 test("classification is a compare-and-set: concurrent classifiers classify a stale batch once, and an alert is logged", { skip }, async () => {
