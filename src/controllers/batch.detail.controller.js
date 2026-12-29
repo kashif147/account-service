@@ -961,6 +961,12 @@ export async function excludeBatchPaymentsToExceptions(req, res) {
 export const MAX_MANUAL_PAYMENT_CENTS = 100000;
 
 const ADD_PROFILE_SCOPE = "batch.add-profile";
+// Manual Payment Entry adds only to a batch that is still pending (P1, owner 2026-12-28): a queued,
+// processing or processed batch is never changed. Case-insensitive; a batch stored without a status
+// is pending (the schema default).
+const PENDING_BATCH = {
+  $or: [{ batchStatus: { $regex: /^\s*pending\s*$/i } }, { batchStatus: { $exists: false } }, { batchStatus: null }],
+};
 // A key claimed for a payment that was never added (the request stopped between the claim and the
 // conditional push) is RELEASED - retired for good, never reused - once untouched for this long, so
 // the CRM, which keeps a key until its outcome is known, learns that it was not applied (P0 key
@@ -1257,9 +1263,14 @@ export async function addPaymentToBatch(req, res) {
         tenantId,
         isDeleted: false,
         "batchPayments.idempotencyKey": { $ne: idempotencyKey },
-        $or: [
-          { fileImportStatus: { $ne: "importing" } },
-          { fileImportStartedAt: { $lt: new Date(Date.now() - BATCH_IMPORT_STALE_MS) } },
+        $and: [
+          PENDING_BATCH,
+          {
+            $or: [
+              { fileImportStatus: { $ne: "importing" } },
+              { fileImportStartedAt: { $lt: new Date(Date.now() - BATCH_IMPORT_STALE_MS) } },
+            ],
+          },
         ],
       },
       { $push: { batchPayments: paymentEntry } },
@@ -1273,6 +1284,25 @@ export async function addPaymentToBatch(req, res) {
         "batchPayments.idempotencyKey": idempotencyKey,
       });
       if (!holder) {
+        const stillPending = await BatchDetail.exists({ _id: batch._id, tenantId, isDeleted: false, ...PENDING_BATCH });
+        if (!stillPending && (await BatchDetail.exists({ _id: batch._id, tenantId, isDeleted: false }))) {
+          // the batch has moved on (queued / processing / processed): this payment can never be added,
+          // so this request's own claim is retired and the answer is definitive
+          await IdempotencyRecord.updateOne(
+            { tenantId, scope: ADD_PROFILE_SCOPE, key: idempotencyKey, claimId: claimId ?? null, status: "pending" },
+            { $set: { status: "released" } },
+          );
+          return res.status(409).json({
+            success: false,
+            code: "BATCH_NOT_PENDING",
+            keyOutcome: await addProfileKeyOutcome(
+              await IdempotencyRecord.findOne({ tenantId, scope: ADD_PROFILE_SCOPE, key: idempotencyKey }).lean(),
+              tenantId,
+              idempotencyKey,
+            ),
+            message: "This batch is no longer pending (it has been queued or processed), so payments cannot be added to it. Nothing was added.",
+          });
+        }
         const importing = await BatchDetail.exists({ _id: batch._id, tenantId, isDeleted: false, fileImportStatus: "importing" });
         if (importing) {
           return res.status(503).json({
@@ -1411,8 +1441,18 @@ export async function processBatchDetail(req, res) {
 
     const userId = req.user?.userId || req.user?.id || req.user?.sub || null;
 
+    // Queued at most once (P0, 2026-12-29): batch posting has no per-payment duplicate guard, so a
+    // second job on the same batch would post every payment again. The update is a compare-and-set on
+    // the status this request read: of concurrent requests only one queues, and a request whose read
+    // was overtaken (the batch was queued, claimed by the job or processed since) queues nothing.
     const queued = await BatchDetail.updateOne(
-      { _id: batchDetailId, tenantId, isDeleted: false, fileImportStatus: { $nin: INCOMPLETE_IMPORT } },
+      {
+        _id: batchDetailId,
+        tenantId,
+        isDeleted: false,
+        fileImportStatus: { $nin: INCOMPLETE_IMPORT },
+        batchStatus: batch.batchStatus ?? null,
+      },
       {
         $set: {
           batchStatus: "queued",
@@ -1427,6 +1467,20 @@ export async function processBatchDetail(req, res) {
       }
     );
     if (queued.matchedCount !== 1) {
+      const now = await BatchDetail.findOne({ _id: batchDetailId, tenantId, isDeleted: false })
+        .select("batchStatus fileImportStatus")
+        .lean();
+      if (!now) {
+        return res.status(404).json({ success: false, message: "Batch detail not found" });
+      }
+      if (!INCOMPLETE_IMPORT.includes(now.fileImportStatus)) {
+        return res.status(400).json({
+          success: false,
+          code: "BATCH_ALREADY_QUEUED",
+          message: "Batch is already queued/being processed",
+          batchStatus: now.batchStatus,
+        });
+      }
       return res.status(409).json({
         success: false,
         code: "BATCH_IMPORT_INCOMPLETE",
