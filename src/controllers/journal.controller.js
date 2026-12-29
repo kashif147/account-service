@@ -7,6 +7,7 @@ import Refund from "../models/refund.model.js";
 import Payment from "../models/payment.model.js";
 import dayjs from "dayjs";
 import { AppError } from "../errors/AppError.js";
+import { assertLedgerIntegrity } from "../services/ledgerIntegrityGate.service.js";
 import { requireTenantId } from "../helpers/tenantScope.js";
 import { logInfo, logWarn, logError } from "../middlewares/logger.mw.js";
 // import { calculateProRataFee } from "../helpers/prorata.js";
@@ -175,6 +176,8 @@ async function relinkEntriesAtomically(tenantId, txn, newEntries, year, oldTotal
  * inside the transaction). Fails closed where transactions are unavailable (no non-atomic fallback).
  */
 export async function withLedgerTransaction(fn) {
+  // fail closed (design 2.14): no ledger write until the unique indexes and transactions are confirmed
+  await assertLedgerIntegrity();
   const session = await mongoose.startSession();
   try {
     let out;

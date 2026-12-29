@@ -129,7 +129,14 @@ member-balance roll-up and its `journal.created.v1` event (outbox, `eventKey`
 answered by reading the entry back, never by posting again. Without transaction support (a standalone
 mongod) posting is refused, 503 `LEDGER_TRANSACTIONS_UNAVAILABLE`, nothing written. The two refund
 re-link functions move their lines and both roll-ups in one transaction, only if the entry is unchanged.
-Entries written before this change: detection only. Matrix: `src/tests/ledgerTransaction.test.mjs`,
+Fail-closed gate (design 2.14, `services/ledgerIntegrityGate.service.js`): every ledger transaction
+(`withLedgerTransaction`) and every batch claim (cron and consumer path) first confirms, from the server's
+index list, the unique `{tenantId, docNo}` GL index, the unique balance key and the outbox `eventKey` index
+(the last is created there; the GL and balance indexes are only verified, they belong to the ledger-tenancy
+migration because `autoIndex` is off in production), and that a transaction runs. Until then posting is 503
+`LEDGER_INTEGRITY_UNCONFIRMED` (or `LEDGER_TRANSACTIONS_UNAVAILABLE`), nothing written, and no batch is
+claimed (a queued batch stays queued); re-checked on demand every `LEDGER_GATE_RECHECK_MS` (15 s).
+Matrix: `src/tests/ledgerIntegrityGate.test.mjs`. Entries written before this change: detection only. Matrix: `src/tests/ledgerTransaction.test.mjs`,
 `ledgerTransactionStandalone.test.mjs`; every throwaway test mongod is a single-node replica set
 (`scripts/test/replset-mongod.mjs`). Still open (next increments): durable per-payment batch posting
 keys (`batchPaymentPostings`), the worker-claim fence inside the same transaction, guarded resume,
