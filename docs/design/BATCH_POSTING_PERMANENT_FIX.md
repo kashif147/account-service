@@ -1,7 +1,9 @@
 # Permanent batch posting protection: design proposal and acceptance matrix
 
-Status: **APPROVED by the owner (2026-12-29), transaction-based design, revision 2** (owner decisions
-and the UAT workstream's review folded in; see section 0). No code, merge, deploy or data change is made by
+Status: revision 2. **The transaction-based design, the recovery rules and the monitoring channel were
+approved by the owner (2026-12-29).** Items still pending owner confirmation are marked PENDING: the
+resume limit N (3 proposed), and the extension to every posting path (2.12), which is an owner
+requirement as relayed by the UAT workstream, recorded here and to be confirmed directly. No code, merge, deploy or data change is made by
 this document. It covers the permanent fixes for:
 
 - **B1** (P0, OPEN): re-processing a part-failed batch posts payments twice. Containment on DEV:
@@ -18,12 +20,13 @@ Containment alone closes neither item.
   entry, the member balance update, the payment posting state and the durable outbox event, all in the
   same database transaction. Uncertain commit outcomes are handled safely (2.3); downstream consumers
   tolerate duplicate delivery (2.5). The unique indexes are confirmed before the new protocol is enabled.
-- **Scope (UAT workstream review, owner requirement "no inconsistent ledger/balance updates"):** every
-  posting path, not batches only (section 2.12).
+- **Scope, PENDING direct owner confirmation** (UAT workstream review, relaying the owner's requirement
+  "no inconsistent ledger/balance updates"): every posting path, not batches only (section 2.12).
+  Implemented in account-service #65 (awaiting approval).
 - **Recovery:** interrupted protocol-2 batches resume automatically ONLY when the previous claim has
   safely expired or been revoked, every committed payment can be identified, completed payments are not
   posted again, the remaining payments can be processed consistently, and reconciliation succeeds.
-  Otherwise stop and refer to finance. Resume limit N: **3 proposed, for the owner to confirm**.
+  Otherwise stop and refer to finance. Resume limit N: **PENDING, 3 proposed**.
 - **Failed batches stay blocked from re-processing**, protocol 2 included (2.7). Legacy (protocol-1)
   interrupted or failed batches stay frozen. No automatic replay of historical transactions.
 - **Monitoring:** notification-service as the finance channel; persistent alerts that survive broker
