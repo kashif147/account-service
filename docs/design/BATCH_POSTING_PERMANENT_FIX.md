@@ -1,9 +1,8 @@
 # Permanent batch posting protection: design proposal and acceptance matrix
 
-Status: revision 2. **The transaction-based design, the recovery rules and the monitoring channel were
-approved by the owner (2026-12-29).** Items still pending owner confirmation are marked PENDING: the
-resume limit N (3 proposed), and the extension to every posting path (2.12), which is an owner
-requirement as relayed by the UAT workstream, recorded here and to be confirmed directly. No code, merge, deploy or data change is made by
+Status: revision 3. **Approved by the owner (2026-12-29):** the transaction-based design, the recovery
+rules, the monitoring channel, a resume limit of **3** (2.6), the extension to **every posting path**
+(2.12) and the legacy-worker queue fence (2.13). No code, merge, deploy or data change is made by
 this document. It covers the permanent fixes for:
 
 - **B1** (P0, OPEN): re-processing a part-failed batch posts payments twice. Containment on DEV:
@@ -20,13 +19,15 @@ Containment alone closes neither item.
   entry, the member balance update, the payment posting state and the durable outbox event, all in the
   same database transaction. Uncertain commit outcomes are handled safely (2.3); downstream consumers
   tolerate duplicate delivery (2.5). The unique indexes are confirmed before the new protocol is enabled.
-- **Scope, PENDING direct owner confirmation** (UAT workstream review, relaying the owner's requirement
-  "no inconsistent ledger/balance updates"): every posting path, not batches only (section 2.12).
-  Implemented in account-service #65 (awaiting approval).
+- **Scope (owner-approved 2026-12-29):** durable posting protection on every financial posting path:
+  write-offs, invoices, receipts, reversals, adjustments, event payments, Stripe payments and refunds
+  (2.12). Existing deterministic keys are reused where proven sufficient; working mechanisms are not
+  rewritten; legitimate separate transactions stay possible. Atomic posting is in account-service #65
+  (awaiting approval).
 - **Recovery:** interrupted protocol-2 batches resume automatically ONLY when the previous claim has
   safely expired or been revoked, every committed payment can be identified, completed payments are not
   posted again, the remaining payments can be processed consistently, and reconciliation succeeds.
-  Otherwise stop and refer to finance. Resume limit N: **PENDING, 3 proposed**.
+  Otherwise stop and refer to finance. Resume limit: **3 automatic recovery attempts** (owner-approved; 2.6).
 - **Failed batches stay blocked from re-processing**, protocol 2 included (2.7). Legacy (protocol-1)
   interrupted or failed batches stay frozen. No automatic replay of historical transactions.
 - **Monitoring:** notification-service as the finance channel; persistent alerts that survive broker
@@ -168,8 +169,23 @@ worker stops; the batch is left to the lease and recovery (no posting without a 
   hashed into the claim); (5) the pre-resume reconciliation of the batch is clean (2.8). If any check
   fails: the batch is set to failed with `requiresReconciliation`, referred to finance with an alert,
   and never resumed.
-- **Resume limit:** after N resumes (proposed 3, owner to confirm), the batch is set to failed with
-  `requiresReconciliation` and an alert.
+- **Recovery attempts (owner-approved 2026-12-29): at most 3.**
+  - The count is `recoveryAttempts` on the batch, incremented in the same compare-and-set that re-queues
+    it, so it survives service restarts and cannot be lost or double-counted.
+  - Controlled delay: a re-queued batch carries `notBeforeAt`; the cron does not claim it earlier.
+    Delays 2 min, 10 min, 30 min for attempts 1-3 (configurable; an attempt never starts inside the
+    lease of the previous claim).
+  - Before each retry, every uncertain outcome is reconciled first: each payment recorded as in flight
+    is resolved by its posting key (posting document present = committed; absent = not committed), and
+    the batch reconciliation (2.8) must be clean.
+  - Stop immediately (failed + `requiresReconciliation` + finance alert, never resumed) on: a financial
+    inconsistency (a GL docNo without its posting document or the reverse, a posting whose amount or
+    member differs from the batch payment, a balance mismatch), an invalid or foreign claim, a payment
+    set changed since claiming, missing or duplicate payment ids, indexes or transactions unavailable,
+    or any non-recoverable error.
+  - After the third unsuccessful attempt the batch is frozen (`failed` + `requiresReconciliation` +
+    `recoveryExhaustedAt`) and finance is notified (2.9).
+  - Legacy (protocol-1) batches and genuinely failed batches are never resumed automatically.
 - **Protocol-1 batches** (anything claimed before deploy) keep #59: failed, reconciliation, never
   resumed.
 - **Owner decision (2026-12-29):** automatic resume, under the conditions above; alert raised either way.
@@ -237,7 +253,7 @@ approval (row 5, "future").
 | #60 (in review) | Removes the only other direct batch posting path; required before this |
 | #61 (in review) | Unchanged; still required |
 
-### 2.12 Every posting path (scope extended, owner requirement)
+### 2.12 Every posting path (owner-approved 2026-12-29)
 
 Every GL entry in account-service is created in one place, `postBalancedJournal` (27 callers in 9
 files: journal controller, credit notes, journal adjustments, member credit operations, payment
@@ -261,6 +277,41 @@ Change (in the same programme, its own PR):
   ids, event registration ids). The matrix gets a row per path family (rows 24-28).
 - Entries created before the change: detection only (the invariant check, 2.4); no automatic correction.
 
+Duplicate protection per path (measured 2026-12-29 from the code): atomic posting (#65) makes each entry
+all-or-nothing; whether a REPEAT is refused depends on the docNo being stable for the same business event.
+| Path | docNo source | Duplicate-safe on repeat? | Change |
+|---|---|---|---|
+| Batch payments | `batch-<random uuid>` | No | Protocol 2: `batch-v2-{batchDetailId}-{paymentId}` + `batchPaymentPostings` unique keys (increment c) |
+| Write-off (`writeOff`) | caller's docNo, else `WO-<time+random>` | Only if the caller sends a docNo | Require a caller key (or derive one from the target + amount + request key); a repeat with the same key is a replay |
+| Invoice, receipt, application-credit claim | caller's docNo (request body) | Yes if the caller keeps it stable | Verify each caller sends a stable docNo; refuse a missing one |
+| Reversals (receipt, write-off, claim) | caller's `reversalDocNo` | Yes if stable | As above; plus "a docNo is reversed at most once" (unique reversal target) |
+| Credit notes, journal adjustments | `CN-{docNo}`, `JADJ-{docNo}` from the approved document | Yes | Reuse (proven by the approve compare-and-set) |
+| Event payments / registrations / refunds | `RCP-EVT-{paymentId}`, `INV-EVT-{registrationId}`, `RFD-EVT-{refundId}`, ... | Yes | Reuse |
+| Stripe payments and refunds | `RCP-{paymentId}`, `RFD-{refundId}` | Yes | Reuse |
+| Prorata / category change | derived from the parent docNo | Yes | Reuse |
+Legitimate separate transactions stay possible: a new business event gets a new key (a second real
+payment by the same member is a different payment id / caller key), never refused as a duplicate.
+
+### 2.13 Legacy workers cannot process new-protocol batches (owner-approved C3c)
+
+An old scheduler (the obsolete container, an Azure instance, or any image before this change) claims
+batches with `batchStatus` in {`queued`, `processing`}. Protocol-2 batches are therefore queued as
+`queued_v2` and claimed into `processing_v2`, values no earlier code reads or writes; the new cron claims
+only those. Every reader of `batchStatus` (backend filters, the consumer path, CRM status labels and
+filters) is enumerated in the increment's PR and mapped (CRM shows "Queued" / "Processing"), and a test
+runs the claim filters of the earlier released images against a `queued_v2` batch to prove none matches.
+Protocol-1 batches keep their status values and stay frozen as today.
+
+### 2.14 Fail-closed gates before enabling financial processing
+
+- Unique indexes are confirmed (listed and compared, never assumed from `autoIndex`, which is off in
+  production) before the affected processing runs: `{tenantId, docNo}` on GL entries, `eventKey` on the
+  outbox, the `batchPaymentPostings` keys and the balance key. Account-owned new collections create
+  theirs explicitly; the GL index is verified, not created at runtime (it is a migration step).
+- Transaction capability is confirmed at startup (a session with a no-op transaction) and on failure.
+- Until both pass, posting answers 503 and the batch cron claims nothing. Gaps found: #65 has no startup
+  index confirmation yet (DEV has the indexes; production would rely on the migration), to be added
+  before any deploy.
 ## 3. Alternative without multi-document transactions
 
 If transactions are unavailable or not wanted, an independently idempotent recovery gives the same
@@ -332,6 +383,9 @@ The financial integrity suite becomes a mandatory release gate for account-servi
   batch, which is an owner-approved write. All other rows are offline.
 - **Before any promotion:** the read-only assessment (2.8) on the target environment, reviewed by the
   owner.
+- **Rollback compatibility:** a deployed change that alters the posting protocol or the database state
+  retires earlier images on the DEV image allowlist (C4); only approved, compatible images can be deployed
+  or rolled back to.
 
 ## 6. Estimate and risks
 
