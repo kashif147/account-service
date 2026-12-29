@@ -341,10 +341,14 @@ test("an added payment's key is never released, however old: 409 applied:true", 
   assert.equal((await entries(b)).length, 1);
 });
 
-test("two separate payments with identical details (new key each): both are added", { skip }, async () => {
+// Option C (owner, 2026-12-29): the second identical payment is warned about first, then added once
+// confirmed; legitimate separate payments stay possible
+test("two separate payments with identical details (new key each): the second is warned about, then added when confirmed", { skip }, async () => {
   const b = await newBatch();
   const r1 = await post(b.id, body(b, 32600, key("sep-1")));
-  const r2 = await post(b.id, body(b, 32600, key("sep-2")));
+  const warned = await post(b.id, body(b, 32600, key("sep-2")));
+  assert.deepEqual([warned.status, warned.code], [409, "POSSIBLE_DUPLICATE"], warned.text);
+  const r2 = await post(b.id, body(b, 32600, key("sep-2"), { confirmPossibleDuplicate: true }));
   assert.deepEqual([r1.status, r1.replayed, r2.status, r2.replayed], [200, false, 200, false]);
   const e = await entries(b);
   assert.deepEqual(e.map((x) => [x.membershipNumber, x.fileRow.valueForPeriodSelected]), [[MEMBER, 32600], [MEMBER, 32600]]);
@@ -463,6 +467,50 @@ test("batch list: mine=1 lists only the caller's batches, summary=1 leaves out p
   assert.ok(full.json.data.some((x) => Array.isArray(x.batchPayments) && x.batchPayments.length));
 });
 
+// ---- Option C (owner, 2026-12-29): a possible duplicate is warned about, never refused
+test("possible duplicate: same member and amount in the batch, new key: 409 with what was recorded; nothing added, no key claimed", { skip }, async () => {
+  const b = await newBatch();
+  assert.equal((await post(b.id, body(b, 4100, key("pd-first")), ADD_READ_A)).status, 200);
+  const claimsBefore = await IdempotencyRecord.countDocuments({ tenantId: TA });
+  const r = await post(b.id, body(b, 4100, key("pd-second")), ADD_READ_A);
+  assert.deepEqual([r.status, r.code], [409, "POSSIBLE_DUPLICATE"], r.text);
+  const d = JSON.parse(r.text).possibleDuplicate;
+  assert.deepEqual([d.kind, d.count, d.membershipNumber, d.amountCents, d.addedByMe], ["manualPayment", 1, MEMBER, 4100, true]);
+  assert.ok(d.addedAt);
+  assert.ok(!r.text.includes("test-key-"), "keys are never returned");
+  assert.equal((await entries(b)).length, 1);
+  assert.equal(await IdempotencyRecord.countDocuments({ tenantId: TA }), claimsBefore);
+  // confirmed: added; a retry of the confirmed request replays it
+  const ok = await post(b.id, body(b, 4100, key("pd-second"), { confirmPossibleDuplicate: true }), ADD_READ_A);
+  assert.deepEqual([ok.status, ok.replayed], [200, false], ok.text);
+  const again = await post(b.id, body(b, 4100, key("pd-second"), { confirmPossibleDuplicate: true }), ADD_READ_A);
+  assert.deepEqual([again.status, again.replayed], [200, true], again.text);
+  assert.equal((await entries(b)).length, 2);
+});
+
+test("no warning for a retry with a known key, another amount, another member, another batch or a file row", { skip }, async () => {
+  const b = await newBatch();
+  const other = await newBatch();
+  assert.equal((await post(b.id, body(b, 4200, key("pdn-1")))).status, 200);
+  // the same key again (a retry after an uncertain outcome): a replay, not a warning
+  const retry = await post(b.id, body(b, 4200, key("pdn-1")));
+  assert.deepEqual([retry.status, retry.replayed], [200, true], retry.text);
+  assert.equal((await post(b.id, body(b, 4201, key("pdn-2")))).status, 200);
+  assert.equal((await post(b.id, body(b, 4200, key("pdn-3"), { membershipNumber: "B00098" }))).status, 200);
+  assert.equal((await post(other.id, body(other, 4200, key("pdn-4")))).status, 200);
+  // a file row for the same member and amount is not a Manual Payment entry: no warning
+  const withRow = await newBatch();
+  await BatchDetail.updateOne({ _id: withRow.id, tenantId: TA }, { $push: { batchPayments: { profileId: PROFILE_ID, membershipNumber: MEMBER, fileRow: { valueForPeriodSelected: 4200 } } } });
+  assert.equal((await post(withRow.id, body(withRow, 4200, key("pdn-5")))).status, 200);
+});
+
+test("the warning only reports another tenant's nothing: tenant B's identical payment is not a possible duplicate in A", { skip }, async () => {
+  const a = await newBatch(TA);
+  const bb = await newBatch(TB);
+  assert.equal((await post(bb.id, body(bb, 4300, key("pdt-b")), CRM_B)).status, 200);
+  assert.equal((await post(a.id, body(a, 4300, key("pdt-a")))).status, 200);
+});
+
 // ---- P1 (owner, 2026-12-28): the API validates on its own; invalid requests create nothing
 const financialCounts = async () => ({
   records: await IdempotencyRecord.countDocuments({ tenantId: TA }),
@@ -526,4 +574,39 @@ test("a payment added while pending, retried after the batch was queued: replaye
   const r = await post(b.id, body(b, 1300, key("queued-retry")));
   assert.deepEqual([r.status, r.replayed], [200, true], r.text);
   assert.equal((await entries(b)).length, 1);
+});
+
+// Owner condition on Option C (2026-12-29): confirming a possible duplicate never bypasses the
+// idempotency protections. A confirmed request is still bound to its key: repeats replay, the key with
+// other details is still 409, a retired key stays retired, and concurrent confirmed repeats add once.
+test("confirmation does not bypass idempotency: confirmed repeats of one key add once; the key with other details is still 409", { skip }, async () => {
+  const b = await newBatch();
+  assert.equal((await post(b.id, body(b, 2700, key("cb-first")))).status, 200);
+  const confirm = { confirmPossibleDuplicate: true };
+  const rs = await Promise.all([1, 2, 3, 4].map(() => post(b.id, body(b, 2700, key("cb-second"), confirm))));
+  assert.ok(rs.every((r) => r.status === 200), rs.map((r) => r.text).join("\n"));
+  assert.equal(rs.filter((r) => r.replayed === false).length, 1, "added once, the others replay");
+  assert.equal((await entries(b)).length, 2);
+  // the same key with another amount, confirmed or not: 409 IDEMPOTENCY_KEY_REUSED, nothing added
+  for (const extra of [confirm, {}]) {
+    const r = await post(b.id, body(b, 2800, key("cb-second"), extra));
+    assert.deepEqual([r.status, r.code], [409, "IDEMPOTENCY_KEY_REUSED"], r.text);
+  }
+  // a known key is answered by its record before any warning, confirmed or not
+  const again = await post(b.id, body(b, 2700, key("cb-first")));
+  assert.deepEqual([again.status, again.replayed], [200, true], again.text);
+  assert.equal((await entries(b)).length, 2);
+});
+
+test("confirmation does not revive a retired key: a released key stays 409 released when confirmed, original details too", { skip }, async () => {
+  const b = await newBatch();
+  // an identical payment is already in the batch, so these requests would be warned about without confirmation
+  assert.equal((await post(b.id, body(b, 1600, key("cr-other")))).status, 200);
+  await rawPending(b, key("cr-stale"), 1600, ADD_PROFILE_KEY_RELEASE_MS + 60 * 1000);
+  const confirm = { confirmPossibleDuplicate: true };
+  const r1 = await post(b.id, body(b, 1700, key("cr-stale"), confirm));
+  assert.deepEqual([r1.status, r1.keyOutcome?.released], [409, true], r1.text);
+  const r2 = await post(b.id, body(b, 1600, key("cr-stale"), confirm));
+  assert.deepEqual([r2.status, r2.keyOutcome?.released], [409, true], r2.text);
+  assert.equal((await entries(b)).length, 1, "only the earlier, separate payment");
 });

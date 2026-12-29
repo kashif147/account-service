@@ -225,9 +225,14 @@ test("the same key with other details or another file: 409 IDEMPOTENCY_KEY_REUSE
   assert.equal(await count(TA, { referenceNumber: "BR-REUSE-2" }), 0);
 });
 
-test("separate batches with identical details (new keys) are both created", { skip }, async () => {
+// Option C (owner, 2026-12-29): the second identical batch is warned about first, then created once
+// confirmed; legitimate separate batches stay possible
+test("separate batches with identical details (new keys): the second is warned about, then created when confirmed", { skip }, async () => {
   const a = await create(fields({ referenceNumber: "BR-TWIN", idempotencyKey: key("twin-1") }));
-  const b = await create(fields({ referenceNumber: "BR-TWIN", idempotencyKey: key("twin-2") }));
+  const warned = await create(fields({ referenceNumber: "BR-TWIN", idempotencyKey: key("twin-2") }));
+  assert.deepEqual([warned.status, warned.code], [409, "POSSIBLE_DUPLICATE"], warned.text);
+  assert.equal(await count(TA, { referenceNumber: "BR-TWIN" }), 1);
+  const b = await create(fields({ referenceNumber: "BR-TWIN", idempotencyKey: key("twin-2"), confirmPossibleDuplicate: "true" }));
   assert.deepEqual([a.status, b.status], [201, 201], a.text + b.text);
   assert.notEqual(a.id, b.id);
   assert.equal(await count(TA, { referenceNumber: "BR-TWIN" }), 2);
@@ -385,10 +390,11 @@ test("retries and a resumed import, then batch processing: ledger and member bal
 });
 
 // ---- Manual Payment Entry on a batch whose import is incomplete (review finding, 2026-12-28)
+// separate, deliberately identical payments: confirmed (Option C) so the warning does not apply
 const addManual = (batchId, ref, k) => fetch(`http://127.0.0.1:${port()}/api/batch-details/add-profile/${batchId}`, {
   method: "POST",
   headers: { authorization: CRM_A, "content-type": "application/json" },
-  body: JSON.stringify({ membershipNumber: MEMBER, memberName: "Alex Example", badgeReferenceNumber: ref, amountCents: 2020, idempotencyKey: k }),
+  body: JSON.stringify({ membershipNumber: MEMBER, memberName: "Alex Example", badgeReferenceNumber: ref, amountCents: 2020, idempotencyKey: k, confirmPossibleDuplicate: true }),
 }).then(async (r) => ({ status: r.status, json: await r.json().catch(() => null) }));
 
 test("a manual payment added after a failed import is kept when the retry re-runs the import", { skip }, async () => {
@@ -512,6 +518,37 @@ test("concurrent creation retries, Manual Payment entries and processing request
   assert.equal(out.results.length, after.batchPayments.length);
 });
 
+// ---- Option C (owner, 2026-12-29): a possible duplicate batch is warned about, never refused
+test("possible duplicate batch: same type, reference (any case, spaces), batch and payment date: 409 with the existing batch; nothing created", { skip }, async () => {
+  const first = await create(fields({ referenceNumber: "BR-PD-1", idempotencyKey: key("pdb-1") }));
+  assert.equal(first.status, 201, first.text);
+  const r = await create(fields({ referenceNumber: "  br-pd-1 ", idempotencyKey: key("pdb-2") }), { file: oneRow() });
+  assert.deepEqual([r.status, r.code], [409, "POSSIBLE_DUPLICATE"], r.text);
+  const d = JSON.parse(r.text).possibleDuplicate;
+  assert.deepEqual([d.kind, d.batchId, d.referenceNumber, d.type, d.createdByMe], ["batch", first.id, "BR-PD-1", "deduction", true]);
+  assert.ok(d.createdAt);
+  assert.equal(await count(TA, { referenceNumber: { $regex: /^\s*br-pd-1\s*$/i } }), 1);
+  // the key was not used: confirming with the same key creates (and imports) once; a retry replays
+  const ok = await create(fields({ referenceNumber: "  br-pd-1 ", idempotencyKey: key("pdb-2"), confirmPossibleDuplicate: "true" }), { file: oneRow() });
+  assert.equal(ok.status, 201, ok.text);
+  const again = await create(fields({ referenceNumber: "  br-pd-1 ", idempotencyKey: key("pdb-2"), confirmPossibleDuplicate: "true" }), { file: oneRow() });
+  assert.deepEqual([again.status, again.replayed], [200, true], again.text);
+  assert.equal(await count(TA, { referenceNumber: { $regex: /^\s*br-pd-1\s*$/i } }), 2);
+});
+
+test("no batch warning for another payment date, another type, a deleted batch, another tenant, or a repeat of the same key", { skip }, async () => {
+  const base = await create(fields({ referenceNumber: "BR-PDN", idempotencyKey: key("pdbn-1") }));
+  assert.equal(base.status, 201, base.text);
+  const repeat = await create(fields({ referenceNumber: "BR-PDN", idempotencyKey: key("pdbn-1") }));
+  assert.deepEqual([repeat.status, repeat.replayed], [200, true], repeat.text);
+  assert.equal((await create(fields({ referenceNumber: "BR-PDN", paymentDate: "2026-03-06", idempotencyKey: key("pdbn-2") }))).status, 201);
+  assert.equal((await create(fields({ referenceNumber: "BR-PDN", type: "cheque", bank: "Example Bank", idempotencyKey: key("pdbn-3") }))).status, 201);
+  assert.equal((await create(fields({ referenceNumber: "BR-PDN", idempotencyKey: key("pdbn-4") }), { auth: CRM_B })).status, 201);
+  const gone = await create(fields({ referenceNumber: "BR-PDN-DEL", idempotencyKey: key("pdbn-5") }));
+  await BatchDetail.updateOne({ _id: gone.id, tenantId: TA }, { $set: { isDeleted: true } });
+  assert.equal((await create(fields({ referenceNumber: "BR-PDN-DEL", idempotencyKey: key("pdbn-6") }))).status, 201);
+});
+
 // ---- a batch is queued for processing at most once (P0, 2026-12-29): posting has no per-payment
 // duplicate guard, so a second job would post every payment again
 test("concurrent process requests: exactly one queues (202), the others 400 BATCH_ALREADY_QUEUED", { skip }, async () => {
@@ -612,6 +649,17 @@ test("concurrent Manual Payment entries and a processing request: every accepted
   assert.deepEqual([late.status, late.json?.code], [409, "BATCH_NOT_PENDING"]);
 });
 
+// Owner condition on Option C (2026-12-29): a confirmed batch creation is still bound to its key.
+test("confirmation does not bypass batch idempotency: confirmed repeats create one batch; the key with other fields is still 409", { skip }, async () => {
+  assert.equal((await create(fields({ referenceNumber: "BR-CB", idempotencyKey: key("cb-1") }))).status, 201);
+  const confirmed = (k, extra = {}) => fields({ referenceNumber: "BR-CB", idempotencyKey: k, confirmPossibleDuplicate: "true", ...extra });
+  const rs = await Promise.all([1, 2, 3].map(() => create(confirmed(key("cb-2")))));
+  assert.deepEqual(rs.map((r) => r.status).sort(), [200, 200, 201], rs.map((r) => r.text).join("\n"));
+  assert.equal(await count(TA, { referenceNumber: "BR-CB" }), 2);
+  const reused = await create(confirmed(key("cb-2"), { description: "Other details" }));
+  assert.deepEqual([reused.status, reused.code], [409, "IDEMPOTENCY_KEY_REUSED"], reused.text);
+  assert.equal(await count(TA, { referenceNumber: "BR-CB" }), 2);
+});
 
 // ---- P0 containment (owner, 2026-12-29): a batch whose processing failed part-way is never processed
 // again. Fictional data, throwaway mongod. The failure is a database error on the progress update after
