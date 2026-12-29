@@ -1154,3 +1154,18 @@ test("resolve-exception: a batch queued between the read and the update is not c
   assert.deepEqual(await excRowsOf(id), before);
   await BatchDetail.updateOne({ _id: id, tenantId: TA }, { $set: { batchStatus: "processed" } });
 });
+
+test("resolve-exception works on an exception created by a real file import (its row carries an _id)", { skip }, async () => {
+  const ref = "BR-EXC-REAL-IMPORT";
+  const r1 = await create(fields({ referenceNumber: ref, idempotencyKey: key("exc-real") }), {
+    file: xlsxFile([[MEMBER, "Example", "Alex", "Alex Example", 15.15], [EXC_REF, "Unknown", "Pat", "Pat Unknown", 7.77]]),
+  });
+  assert.ok(r1.id, r1.text);
+  const b = await BatchDetail.findOne({ _id: r1.id, tenantId: TA }).lean();
+  assert.equal(b.batchExceptions.length, 1, JSON.stringify(b.batchExceptions));
+  assert.ok(b.batchExceptions[0]._id, "an imported exception row has an _id");
+  const r = await resolveException(r1.id);
+  assert.equal(r.status, 200, JSON.stringify(r.json));
+  assert.deepEqual(await excRowsOf(r1.id), { payments: 2, exceptions: 0 });
+  await BatchDetail.updateOne({ _id: r1.id, tenantId: TA }, { $set: { batchStatus: "processed" } });
+});
