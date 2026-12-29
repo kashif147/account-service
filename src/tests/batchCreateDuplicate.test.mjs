@@ -579,3 +579,30 @@ test("a queued request survives a restart: it is state in the database, claimed 
   assert.equal(run.success, true, JSON.stringify(run));
   assert.equal(await batchGl("BR-RESTART-Q"), 1);
 });
+
+// Pending-batch check at the database update (owner condition on #54, 2026-12-29): Manual Payment
+// entries racing a processing request either land before the batch is queued (and are processed with
+// it) or are refused; none is lost or added to a queued batch afterwards.
+test("concurrent Manual Payment entries and a processing request: every accepted entry is in the batch the job posts; the rest are refused BATCH_NOT_PENDING", { skip }, async () => {
+  const ref = "BR-RACE-MP";
+  const r1 = await create(fields({ referenceNumber: ref, idempotencyKey: key("race-mp") }), { file: oneRow() });
+  const ops = [
+    ...[1, 2, 3, 4, 5].map((n) => addManual(r1.id, ref, key(`race-mp-${n}`)).then((r) => ({ kind: "manual", n, status: r.status, code: r.json?.code }))),
+    processBatch(r1.id).then((r) => ({ kind: "process", status: r.status })),
+  ];
+  const rs = await Promise.all(ops);
+  assert.equal(rs.find((r) => r.kind === "process").status, 202, JSON.stringify(rs));
+  const manual = rs.filter((r) => r.kind === "manual");
+  assert.ok(manual.every((r) => r.status === 200 || (r.status === 409 && r.code === "BATCH_NOT_PENDING")), JSON.stringify(rs));
+  const accepted = manual.filter((r) => r.status === 200).map((r) => key(`race-mp-${r.n}`)).sort();
+  const queued = await BatchDetail.findOne({ _id: r1.id, tenantId: TA }).lean();
+  assert.equal(queued.batchStatus, "queued");
+  assert.deepEqual(queued.batchPayments.filter((p) => p.idempotencyKey).map((p) => p.idempotencyKey).sort(), accepted);
+  // the job posts exactly the batch's payments, accepted entries included
+  const run = await runBatchProcessing(r1.id, TA, {});
+  assert.equal(run.success, true, JSON.stringify(run));
+  assert.equal(await batchGl(ref), queued.batchPayments.length);
+  // after queueing, every new entry is refused at the update
+  const late = await addManual(r1.id, ref, key("race-mp-late"));
+  assert.deepEqual([late.status, late.json?.code], [409, "BATCH_NOT_PENDING"]);
+});
