@@ -32,9 +32,17 @@ BatchDetail.updateOne = function (filter, update, ...rest) {
 };
 if (KILL_AT === "during-posting" || KILL_AT === "after-ledger-write") {
   const realCreate = GL.create.bind(GL);
+  // n = how many distinct payments (docNos) have reached their GL write. Not calls: the ledger write runs
+  // in a transaction that withTransaction may re-run after a transient error, calling create again for
+  // the same payment.
+  const seen = new Set();
   let n = 0;
   GL.create = async (...args) => {
-    n += 1;
+    const doc = Array.isArray(args[0]) ? args[0][0] : args[0];
+    if (!seen.has(doc?.docNo)) {
+      seen.add(doc?.docNo);
+      n = seen.size;
+    }
     if (KILL_AT === "during-posting" && n === 2) die();
     const out = await realCreate(...args);
     if (KILL_AT === "after-ledger-write" && n === 1) die();

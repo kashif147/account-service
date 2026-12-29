@@ -942,11 +942,17 @@ test("a worker that keeps posting is never classified, however long ago its batc
   const realCreate = GL.create.bind(GL);
   const arrivals = [];
   const releases = [];
+  // per payment (docNo), not per call: the ledger transaction may be re-run after a transient error
+  const docNoOf = (a) => (Array.isArray(a[0]) ? a[0][0] : a[0])?.docNo;
+  const held = new Set();
   GL.create = async (...a) => {
-    await new Promise((release) => {
-      releases.push(release);
-      arrivals.shift()?.();
-    });
+    if (!held.has(docNoOf(a))) {
+      held.add(docNoOf(a));
+      await new Promise((release) => {
+        releases.push(release);
+        arrivals.shift()?.();
+      });
+    }
     return realCreate(...a);
   };
   const arrived = () => new Promise((r) => arrivals.push(r));
@@ -1019,9 +1025,14 @@ test("a hung worker is classified; when it wakes it posts at most the payment in
   const gate = new Promise((r) => (wake = r));
   let reachedHang;
   const hanging = new Promise((r) => (reachedHang = r));
+  // n = distinct payments (docNos) reaching their GL write, not calls (a transaction may be re-run)
+  const seen = new Set();
   GL.create = async (...a) => {
-    n += 1;
-    if (n === 2) {
+    const d = (Array.isArray(a[0]) ? a[0][0] : a[0])?.docNo;
+    const first = !seen.has(d);
+    seen.add(d);
+    n = seen.size;
+    if (n === 2 && first) {
       reachedHang();
       await gate; // the worker hangs as it posts the second payment
     }
