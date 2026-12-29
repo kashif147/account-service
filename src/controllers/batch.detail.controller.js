@@ -1291,6 +1291,26 @@ export async function addPaymentToBatch(req, res) {
   }
 }
 
+/** A batch whose processing failed (status "failed" in any case, or the permanent marker). */
+export function isFailedProcessing(batch) {
+  return (
+    batch?.processingFailedAt != null ||
+    String(batch?.batchStatus ?? "").trim().toLowerCase() === "failed"
+  );
+}
+
+function failedProcessingRefusal(batch) {
+  return {
+    success: false,
+    code: "BATCH_PROCESSING_FAILED",
+    batchStatus: batch.batchStatus,
+    processedTransactions: batch.processedTransactions ?? null,
+    totalTransactions: batch.totalTransactions ?? null,
+    message:
+      "Processing of this batch failed part-way, so some of its payments may already be posted to the ledger. It cannot be processed again. Ask finance to review the batch's ledger entries before any further action.",
+  };
+}
+
 export async function processBatchDetail(req, res) {
   try {
     if (req.user?.userType !== "CRM") {
@@ -1333,6 +1353,15 @@ export async function processBatchDetail(req, res) {
       });
     }
 
+    // P0 containment (owner, 2026-12-29): a batch whose processing failed may already have some of its
+    // payments in the ledger. Batch postings carry no per-payment key (random docNo) and no batch id,
+    // and the progress count is written only after each chunk, so whether a payment posted cannot be
+    // established reliably: such a batch is never processed again. Existing records are left as they
+    // are (nothing reversed, deleted or corrected); finance reviews the batch's ledger entries.
+    if (isFailedProcessing(batch)) {
+      return res.status(409).json(failedProcessingRefusal(batch));
+    }
+
     const batchPayments = Array.isArray(batch.batchPayments)
       ? batch.batchPayments
       : [];
@@ -1369,6 +1398,7 @@ export async function processBatchDetail(req, res) {
         isDeleted: false,
         fileImportStatus: { $nin: INCOMPLETE_IMPORT },
         batchStatus: batch.batchStatus ?? null,
+        processingFailedAt: null,
       },
       {
         $set: {
@@ -1385,10 +1415,13 @@ export async function processBatchDetail(req, res) {
     );
     if (queued.matchedCount !== 1) {
       const now = await BatchDetail.findOne({ _id: batchDetailId, tenantId, isDeleted: false })
-        .select("batchStatus fileImportStatus")
+        .select("batchStatus fileImportStatus processingFailedAt processedTransactions failedTransactions totalTransactions")
         .lean();
       if (!now) {
         return res.status(404).json({ success: false, message: "Batch detail not found" });
+      }
+      if (isFailedProcessing(now)) {
+        return res.status(409).json(failedProcessingRefusal(now));
       }
       if (!INCOMPLETE_IMPORT.includes(now.fileImportStatus)) {
         return res.status(400).json({

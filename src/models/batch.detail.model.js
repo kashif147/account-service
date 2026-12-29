@@ -61,6 +61,13 @@ const BatchDetailSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+    // Set when processing failed after posting began (P0 containment, 2026-12-29) and never cleared:
+    // some of the batch's payments may be in the ledger, and batch postings carry no per-payment key,
+    // so the batch is never processed again (re-queue refused, job claim excluded).
+    processingFailedAt: {
+      type: Date,
+      default: null,
+    },
     totalTransactions: {
       type: Number,
       default: 0,

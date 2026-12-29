@@ -67,6 +67,8 @@ export async function runBatchProcessing(
           _id: batchDetailId,
           isDeleted: false,
           batchStatus: { $in: ["processing", "queued"] },
+          // never a batch whose earlier processing failed after posting began (P0 containment)
+          processingFailedAt: null,
         },
         {
           $set: {
@@ -214,7 +216,7 @@ export async function runBatchProcessing(
         );
         await BatchDetail.updateOne(
           { _id: batchDetailId, isDeleted: false },
-          { $set: { batchStatus: "failed" } }
+          { $set: { batchStatus: "failed", processingFailedAt: new Date() } }
         );
         return {
           success: false,
@@ -304,6 +306,7 @@ export async function runBatchProcessing(
       {
         $set: {
           batchStatus: "failed",
+          processingFailedAt: new Date(),
           processingCompletedAt: new Date(),
           totalTransactions,
           processedTransactions: totalProcessed,
