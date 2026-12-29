@@ -37,6 +37,9 @@ import { PINNED_TEST_RABBIT_URL, RABBIT_URL_VARS, rabbitEnvMessage, rabbitEnvPro
 
 if (process.env.NODE_TEST_CONTEXT) {
   const { after, beforeEach, afterEach } = await import("node:test");
+  // throwaway mongods spawned by tests run as single-node replica sets (transactions), see the module
+  const { installReplSetMongod } = await import("./replset-mongod.mjs");
+  installReplSetMongod();
 
   const loaded = new Set();
   registerHooks({
