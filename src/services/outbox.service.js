@@ -23,7 +23,7 @@ export function setOutboxPublisher(fn) {
  * Record an event. Idempotent on eventKey: the same fact enqueued twice is stored once.
  * @returns {Promise<{created: boolean}>}
  */
-export async function enqueueOutboxEvent({ eventKey, tenantId, routingKey, data, correlationId }, { session } = {}) {
+export async function enqueueOutboxEvent({ eventKey, tenantId, routingKey, data, correlationId, metadata }, { session } = {}) {
   if (!eventKey || !tenantId || !routingKey) {
     throw new Error("enqueueOutboxEvent: eventKey, tenantId and routingKey are required");
   }
@@ -36,6 +36,7 @@ export async function enqueueOutboxEvent({ eventKey, tenantId, routingKey, data,
         routingKey,
         data: { ...data, eventKey },
         correlationId: correlationId || eventKey,
+        ...(metadata ? { metadata } : {}),
         status: "PENDING",
         attempts: 0,
         nextAttemptAt: new Date(),
@@ -72,6 +73,7 @@ export async function relayOutboxOnce({ now = new Date(), limit = 50 } = {}) {
     let error = null;
     try {
       ok = await publish(row.routingKey, row.data, {
+        ...(row.metadata || {}),
         tenantId: row.tenantId,
         correlationId: row.correlationId,
         eventKey: row.eventKey,
@@ -117,7 +119,12 @@ export function startOutboxRelay({ intervalMs = Number(process.env.OUTBOX_RELAY_
   const tick = async () => {
     if (stopped) return;
     try {
-      await relayOutboxOnce();
+      // drain: keep going while full pages publish (a 5,000-payment batch queues 5,000 journal events),
+      // bounded per tick so a broker that accepts slowly cannot pin the loop
+      for (let page = 0; page < 40; page += 1) {
+        const r = await relayOutboxOnce();
+        if (stopped || r.due < 50 || r.failed > 0) break;
+      }
     } catch (err) {
       logger.warn({ error: err.message }, "Outbox relay tick failed");
     }

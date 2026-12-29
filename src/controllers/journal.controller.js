@@ -22,6 +22,7 @@ import { publishDomainEvent, EVENT_TYPES } from "../rabbitMQ/events.js";
 import { notifyMemberFinanceUpdated } from "../services/memberFinanceRealtimeNotify.service.js";
 import { notifyMemberPaymentReceiptPosted } from "../services/memberReceiptReminderNotify.service.js";
 import { globalDBLimiter } from "../config/globalLimiter.js";
+import { enqueueOutboxEvent } from "../services/outbox.service.js";
 import { randomUUID } from "crypto";
 import { enrichStripePaymentItems } from "../services/stripe.payment.enrichment.service.js";
 import { attachTxTypesToLedgerItems } from "../helpers/glTransactionTxType.js";
@@ -127,7 +128,7 @@ function applicationIdsEqual(a, b) {
   return ca !== "" && ca === cb;
 }
 
-async function bulkWriteMaterializedRollup(year, totals, sign = 1, tenantId) {
+async function bulkWriteMaterializedRollup(year, totals, sign = 1, tenantId, session = null) {
   if (!totals?.size) return;
   const tid = requireTenantId(tenantId);
   const ops = [];
@@ -146,8 +147,71 @@ async function bulkWriteMaterializedRollup(year, totals, sign = 1, tenantId) {
       },
     });
   }
-  if (ops.length) await MaterializedBalance.bulkWrite(ops, { ordered: false });
+  if (ops.length) await MaterializedBalance.bulkWrite(ops, { ordered: false, ...(session ? { session } : {}) });
 }
+
+/**
+ * Refund re-link (permanent posting protection, design 2.12): the GL entry's new lines and both balance
+ * roll-ups (old effect backwards, new forwards) in ONE transaction, applied only if the entry is still
+ * as it was read (a concurrent re-link of the same entry changes nothing a second time).
+ * @returns {Promise<boolean>} true when this call re-linked the entry
+ */
+async function relinkEntriesAtomically(tenantId, txn, newEntries, year, oldTotals, newTotals) {
+  return withLedgerTransaction(async (session) => {
+    const current = await GLTransaction.findOne({ _id: txn._id, tenantId }).session(session).lean();
+    if (!current || JSON.stringify(current.entries) !== JSON.stringify(txn.entries)) return false;
+    await bulkWriteMaterializedRollup(year, oldTotals, -1, tenantId, session);
+    await bulkWriteMaterializedRollup(year, newTotals, 1, tenantId, session);
+    await GLTransaction.updateOne({ _id: txn._id, tenantId }, { $set: { entries: newEntries } }, { session });
+    return true;
+  });
+}
+
+/**
+ * Ledger transaction (permanent posting protection, owner 2026-12-29;
+ * docs/design/BATCH_POSTING_PERMANENT_FIX.md 2.3 / 2.12). A GL entry, its member-balance roll-up and its
+ * journal event (outbox) are written in ONE multi-document transaction: a crash at any point leaves all
+ * of them or none. Transient errors are retried by withTransaction (fn must be safe to re-run: it reads
+ * inside the transaction). Fails closed where transactions are unavailable (no non-atomic fallback).
+ */
+export async function withLedgerTransaction(fn) {
+  const session = await mongoose.startSession();
+  try {
+    let out;
+    await session.withTransaction(
+      async () => {
+        out = await fn(session);
+      },
+      { readConcern: { level: "snapshot" }, writeConcern: { w: "majority" }, readPreference: "primary" }
+    );
+    return out;
+  } catch (err) {
+    if (err?.code === 20 || /Transaction numbers are only allowed/i.test(err?.message || "")) {
+      // 503: the database cannot run the ledger transaction; nothing was written (fail closed)
+      throw new AppError("Ledger transactions are unavailable: nothing was posted", 503, "LEDGER_TRANSACTIONS_UNAVAILABLE");
+    }
+    throw err;
+  } finally {
+    await session.endSession();
+  }
+}
+
+/** Deep copy without undefined values: the outbox stores the event as a document, where an undefined
+ * field would arrive as null; the direct publish this replaces omitted it. Dates and ObjectIds kept. */
+function withoutUndefined(value) {
+  if (Array.isArray(value)) return value.map(withoutUndefined);
+  if (value && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype) {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) if (v !== undefined) out[k] = withoutUndefined(v);
+    return out;
+  }
+  return value;
+}
+
+const isDuplicateKeyError = (err) => err?.code === 11000 || /E11000/.test(err?.message || "");
+const isUncertainCommit = (err) =>
+  Boolean(err?.hasErrorLabel?.("UnknownTransactionCommitResult")) ||
+  (Array.isArray(err?.errorLabels) && err.errorLabels.includes("UnknownTransactionCommitResult"));
 
 /**
  * Move Refund journals still keyed by applicationId on 2020 to the approved memberId,
@@ -211,14 +275,7 @@ export async function relinkRefundGlFromApplicationToMember({
       entries: newEntries,
     });
 
-    await bulkWriteMaterializedRollup(year, oldTotals, -1, tid);
-    await bulkWriteMaterializedRollup(year, newTotals, 1, tid);
-
-    await GLTransaction.updateOne(
-      { _id: txn._id, tenantId: tid },
-      { $set: { entries: newEntries } },
-    );
-    updated += 1;
+    if (await relinkEntriesAtomically(tid, txn, newEntries, year, oldTotals, newTotals)) updated += 1;
   }
 
   return { updated };
@@ -286,14 +343,7 @@ export async function relinkPostedRefundGlFromRefundDocuments({
       entries: newEntries,
     });
 
-    await bulkWriteMaterializedRollup(year, oldTotals, -1, tenantId);
-    await bulkWriteMaterializedRollup(year, newTotals, 1, tenantId);
-
-    await GLTransaction.updateOne(
-      { _id: txn._id, tenantId },
-      { $set: { entries: newEntries } },
-    );
-    updated += 1;
+    if (await relinkEntriesAtomically(tenantId, txn, newEntries, year, oldTotals, newTotals)) updated += 1;
   }
 
   return { updated };
@@ -319,6 +369,9 @@ export async function postBalancedJournal({
   batchType,
   batchName,
   batchDetailId,
+  // optional: the caller's own ledger transaction (withLedgerTransaction). The entry, its roll-up and its
+  // event are then written in it, so the caller can add its own writes (e.g. a claim fence) atomically.
+  session: callerSession = null,
 }) {
   // Wrap entire function in global DB limiter
   // This ensures all journal operations share the same resource pool
@@ -379,115 +432,147 @@ export async function postBalancedJournal({
       }
     }
 
-    // idempotency on docNo (unique per tenant)
-    const exists = await GLTransaction.findOne({ tenantId: tid, docNo }).lean();
-    if (exists) return exists;
+    // GL entry + member-balance roll-up + journal event (outbox), atomically (withLedgerTransaction).
+    // The early return on an existing docNo is safe for every entry written this way: its roll-up
+    // committed with it. (Entries written before this change are covered by detection only.)
+    const writeInTransaction = async (session) => {
+      const exists = await GLTransaction.findOne({ tenantId: tid, docNo }).session(session).lean();
+      if (exists) return { existing: exists };
 
-    // strip helper and persist
-    const entries = enriched.map(({ _a, ...rest }) => rest);
-    const txn = await GLTransaction.create({
-      tenantId: tid,
-      date,
-      ...(userId != null && String(userId).trim() !== ""
-        ? { userId: String(userId).trim() }
-        : {}),
-      docType,
-      docNo,
-      ...(reference != null && String(reference).trim() !== ""
-        ? { reference: String(reference).trim() }
-        : {}),
-      memo,
-      entries,
-      ...(settlement && { settlement }),
-      ...(sourceApplicationId != null &&
-      String(sourceApplicationId).trim() !== ""
-        ? { sourceApplicationId: String(sourceApplicationId).trim() }
-        : {}),
-      ...(claimMemberId != null && String(claimMemberId).trim() !== ""
-        ? { claimMemberId: String(claimMemberId).trim() }
-        : {}),
-    });
+      // strip helper and persist
+      const entries = enriched.map(({ _a, ...rest }) => rest);
+      const [created] = await GLTransaction.create([{
+        tenantId: tid,
+        date,
+        ...(userId != null && String(userId).trim() !== ""
+          ? { userId: String(userId).trim() }
+          : {}),
+        docType,
+        docNo,
+        ...(reference != null && String(reference).trim() !== ""
+          ? { reference: String(reference).trim() }
+          : {}),
+        memo,
+        entries,
+        ...(settlement && { settlement }),
+        ...(sourceApplicationId != null &&
+        String(sourceApplicationId).trim() !== ""
+          ? { sourceApplicationId: String(sourceApplicationId).trim() }
+          : {}),
+        ...(claimMemberId != null && String(claimMemberId).trim() !== ""
+          ? { claimMemberId: String(claimMemberId).trim() }
+          : {}),
+      }], { session });
+      const txn = created;
 
-    const { year, totals } = rollupMemberBalances({ date, entries });
-    await bulkWriteMaterializedRollup(year, totals, 1, tid);
+      const { year, totals } = rollupMemberBalances({ date, entries });
+      await bulkWriteMaterializedRollup(year, totals, 1, tid, session);
 
-    const memberId = resolveMemberIdForJournalEvent({
-      claimMemberId: txn.claimMemberId,
-      entries: txn.entries,
-      memo: txn.memo,
-      lines,
-    });
+      const memberId = resolveMemberIdForJournalEvent({
+        claimMemberId: txn.claimMemberId,
+        entries: txn.entries,
+        memo: txn.memo,
+        lines,
+      });
 
-    const resolvedTenantId = tid;
+      const resolvedTenantId = tid;
 
-    const resolvedProfileId =
-      profileId != null && String(profileId).trim()
-        ? String(profileId).trim()
-        : undefined;
+      const resolvedProfileId =
+        profileId != null && String(profileId).trim()
+          ? String(profileId).trim()
+          : undefined;
 
-    const adjSubType = (lines || []).find((l) => l?.adjSubType)?.adjSubType;
-    const resolvedPaymentMethod =
-      paymentMethod ||
-      (batchType ? paymentMethodFromBatchType(batchType) : null) ||
-      inferPaymentMethodFromLines(lines || txn.entries);
+      const adjSubType = (lines || []).find((l) => l?.adjSubType)?.adjSubType;
+      const resolvedPaymentMethod =
+        paymentMethod ||
+        (batchType ? paymentMethodFromBatchType(batchType) : null) ||
+        inferPaymentMethodFromLines(lines || txn.entries);
 
-    const auditAction = resolveJournalAuditAction({
-      docType: txn.docType,
-      operation,
-      paymentMethod: resolvedPaymentMethod,
-      adjSubType,
-      settlement: txn.settlement,
-    });
+      const auditAction = resolveJournalAuditAction({
+        docType: txn.docType,
+        operation,
+        paymentMethod: resolvedPaymentMethod,
+        adjSubType,
+        settlement: txn.settlement,
+      });
 
-    const financeSnapshot = buildFinanceAuditSnapshot({
-      docNo: txn.docNo,
-      docType: txn.docType,
-      date: txn.date,
-      reference: txn.reference,
-      memo: txn.memo,
-      memberId: memberId || undefined,
-      profileId: resolvedProfileId,
-      paymentMethod: resolvedPaymentMethod,
-      operation: operation || "postBalancedJournal",
-      totalDebit: deb,
-      totalCredit: cre,
-      settlement: txn.settlement,
-      batchType,
-      batchName,
-      batchDetailId,
-    });
-
-    // Publish journal created event
-    await publishDomainEvent(
-      EVENT_TYPES.JOURNAL_CREATED,
-      {
-        journalId: txn._id,
+      const financeSnapshot = buildFinanceAuditSnapshot({
         docNo: txn.docNo,
         docType: txn.docType,
         date: txn.date,
         reference: txn.reference,
         memo: txn.memo,
-        sourceApplicationId: txn.sourceApplicationId,
-        claimMemberId: txn.claimMemberId,
         memberId: memberId || undefined,
         profileId: resolvedProfileId,
-        tenantId: resolvedTenantId,
-        createdBy: userId != null ? String(userId) : undefined,
-        action: auditAction,
         paymentMethod: resolvedPaymentMethod,
         operation: operation || "postBalancedJournal",
-        entries: txn.entries,
         totalDebit: deb,
         totalCredit: cre,
-        financeSnapshot,
-      },
-      {
-        source: "journal.controller",
-        operation: operation || "postBalancedJournal",
-        action: auditAction,
-        ...(resolvedTenantId ? { tenantId: resolvedTenantId } : {}),
+        settlement: txn.settlement,
+        batchType,
+        batchName,
+        batchDetailId,
+      });
+
+      // journal created event: durable, delivered by the outbox relay (deduped on eventKey)
+      await enqueueOutboxEvent(
+        {
+          eventKey: `journal.created:${tid}:${txn.docNo}`,
+          tenantId: tid,
+          routingKey: EVENT_TYPES.JOURNAL_CREATED,
+          data: withoutUndefined({
+              journalId: txn._id,
+              docNo: txn.docNo,
+              docType: txn.docType,
+              date: txn.date,
+              reference: txn.reference,
+              memo: txn.memo,
+              sourceApplicationId: txn.sourceApplicationId,
+              claimMemberId: txn.claimMemberId,
+              memberId: memberId || undefined,
+              profileId: resolvedProfileId,
+              tenantId: resolvedTenantId,
+              createdBy: userId != null ? String(userId) : undefined,
+              action: auditAction,
+              paymentMethod: resolvedPaymentMethod,
+              operation: operation || "postBalancedJournal",
+              entries: txn.toObject().entries,
+              totalDebit: deb,
+              totalCredit: cre,
+              financeSnapshot,
+            }),
+          metadata: withoutUndefined({
+            source: "journal.controller",
+            operation: operation || "postBalancedJournal",
+            action: auditAction,
+            ...(resolvedTenantId ? { tenantId: resolvedTenantId } : {}),
+          }),
+        },
+        { session }
+      );
+      return { txn, memberId, resolvedTenantId };
+    };
+
+    let written;
+    if (callerSession) {
+      // inside the caller's transaction: its commit (and its handling of an uncertain outcome) decides
+      written = await writeInTransaction(callerSession);
+      if (written.existing) return written.existing;
+      return labelled(written.txn);
+    }
+    try {
+      written = await withLedgerTransaction(writeInTransaction);
+    } catch (err) {
+      // a concurrent posting of the same docNo won (unique {tenantId, docNo}), or the commit outcome is
+      // unknown: the outcome is read back, never guessed (an entry that exists committed with its roll-up)
+      if (isDuplicateKeyError(err) || isUncertainCommit(err)) {
+        const committed = await GLTransaction.findOne({ tenantId: tid, docNo }).read("primary").lean();
+        if (committed) return committed;
       }
-    );
+      throw err;
+    }
+    if (written.existing) return written.existing;
+    const { txn, memberId, resolvedTenantId } = written;
 
     const financeDocTypes = new Set(["Receipt", "Claim", "Refund", "WriteOff"]);
     if (resolvedTenantId && memberId && financeDocTypes.has(txn.docType)) {
@@ -518,14 +603,18 @@ export async function postBalancedJournal({
       }).catch(() => {});
     }
 
-    // add a friendly label in the response
-    const obj = txn.toObject();
-    obj.entries = obj.entries.map((e) => ({
-      ...e,
-      accountLabel: `${e.accountCode} (${e.accountName})`,
-    }));
-    return obj;
+    return labelled(txn);
   });
+}
+
+// add a friendly label in the response
+function labelled(txn) {
+  const obj = txn.toObject();
+  obj.entries = obj.entries.map((e) => ({
+    ...e,
+    accountLabel: `${e.accountCode} (${e.accountName})`,
+  }));
+  return obj;
 }
 
 // Invoice → 1400 (Accounts receivable - Members) debit, income credit
