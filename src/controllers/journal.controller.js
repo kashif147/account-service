@@ -893,112 +893,6 @@ export async function receipt(req, res, next) {
   }
 }
 
-/**
- * Process batch payments (deduction batch): shared by HTTP handler and RabbitMQ worker.
- * @param {string|Date} paymentDate
- * @param {Array} batchPayments
- * @returns {Promise<{ processed: number, failed: number, results: array, errors?: array }>}
- */
-export async function runProcessDeductionBatchPayments(
-  paymentDate,
-  batchPayments,
-  options = {}
-) {
-  const userId =
-    options?.userId != null && String(options.userId).trim() !== ""
-      ? String(options.userId).trim()
-      : undefined;
-  const tenantId = requireTenantId(options?.tenantId);
-  if (!batchPayments || !Array.isArray(batchPayments) || batchPayments.length === 0) {
-    throw AppError.badRequest("batchPayments array is required and must not be empty", {
-      batchPayments: batchPayments ?? "missing",
-    });
-  }
-
-  const date =
-    paymentDate instanceof Date ? paymentDate : new Date(paymentDate);
-  if (Number.isNaN(date.getTime())) {
-    throw AppError.badRequest("paymentDate must be a valid date", { paymentDate });
-  }
-
-  const results = [];
-  const errors = [];
-
-  for (let i = 0; i < batchPayments.length; i++) {
-    const row = batchPayments[i];
-    const membershipNumber = row?.membershipNumber ?? row?.fileRow?.membershipNumber;
-    const amount = row?.fileRow?.valueForPeriodSelected ?? row?.valueForPeriodSelected;
-
-    if (!membershipNumber) {
-      errors.push({ index: i, reason: "membershipNumber missing" });
-      continue;
-    }
-    if (amount == null || Number(amount) <= 0) {
-      errors.push({
-        index: i,
-        membershipNumber,
-        reason: "valueForPeriodSelected missing or not positive",
-      });
-      continue;
-    }
-
-    const amountNum = Number(amount);
-
-    const creditLines = await buildMemberReceiptCreditEntries(
-      String(membershipNumber),
-      amountNum,
-      date,
-      { tenantId },
-    );
-    const lines = [
-      { accountCode: "1230", dc: "D", amount: amountNum },
-      ...creditLines,
-    ];
-
-    const settlement = {
-      provider: "test",
-      status: "PENDING",
-    };
-
-    try {
-      const txn = await postBalancedJournal({
-        date,
-        userId,
-        tenantId,
-        profileId: row?.profileId ? String(row.profileId) : undefined,
-        docType: "Receipt",
-        docNo: `test-${randomUUID()}`,
-        memo: "test",
-        lines,
-        operation: "batch_payment",
-        paymentMethod: "salary_deduction",
-        batchType: "deduction",
-        settlement,
-      });
-      results.push({
-        index: i,
-        membershipNumber,
-        amount: amountNum,
-        docNo: txn.docNo,
-        id: txn._id,
-      });
-    } catch (err) {
-      errors.push({
-        index: i,
-        membershipNumber,
-        reason: err.message || "postBalancedJournal failed",
-      });
-    }
-  }
-
-  return {
-    processed: results.length,
-    failed: errors.length,
-    results,
-    errors: errors.length ? errors : undefined,
-  };
-}
-
 function resolveBatchClearingCode(batchType) {
   const normalized = String(batchType || "")
     .trim()
@@ -1159,22 +1053,6 @@ export async function runProcessBatchPayments(
     results,
     errors: errors.length ? errors : undefined,
   };
-}
-
-/**
- * Process batch: HTTP entry; body { paymentDate, batchPayments }.
- */
-export async function processDeductionBatch(req, res, next) {
-  try {
-    const out = await runProcessDeductionBatchPayments(
-      req.body.paymentDate,
-      req.body.batchPayments,
-      { userId: req.ctx?.userId, tenantId: requireTenantId(req) }
-    );
-    res.status(201).json(out);
-  } catch (e) {
-    next(e);
-  }
 }
 
 /** YYYY-MM-DD for journal header date, or null if invalid. */

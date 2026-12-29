@@ -143,9 +143,9 @@ test("9 journal authenticated routes run ensureAuthenticated -> tenantContextWar
   const idxChain = jr.indexOf("...ensureAuthenticatedWithTenantContext,");
   const idxPerm = jr.indexOf('requirePermission("accounts.journals"');
   assert.ok(idxChain > -1 && idxPerm > idxChain);
-  // 19 authenticated routes adopted
+  // 18 authenticated routes adopted (19 until POST /process-batch was removed, P0 2026-12-29)
   const spreads = (jr.match(/\.\.\.ensureAuthenticatedWithTenantContext,/g) || []).length;
-  assert.equal(spreads, 19);
+  assert.equal(spreads, 18);
 });
 test("10 manual-payment S2S routes remain excluded (internalOrAuthenticated, no guard)", () => {
   const jr = read(path.join("routes", "journal.routes.js"));
@@ -229,9 +229,9 @@ test("14 reports router has no internal/S2S/webhook routes (nothing to exclude)"
     assert.ok(!rr.includes(bad), `reports router must not contain ${bad}`);
   }
 });
-test("15 journal pilot unchanged (19 guarded routes, 3 S2S excluded)", () => {
+test("15 journal pilot unchanged (18 guarded routes since POST /process-batch was removed, 3 S2S excluded)", () => {
   const jr = read(path.join("routes", "journal.routes.js"));
-  assert.equal((jr.match(/\.\.\.ensureAuthenticatedWithTenantContext,/g) || []).length, 19);
+  assert.equal((jr.match(/\.\.\.ensureAuthenticatedWithTenantContext,/g) || []).length, 18);
   assert.equal((jr.match(/\n\s*internalOrAuthenticated,/g) || []).length, 3);
 });
 

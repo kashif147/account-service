@@ -244,22 +244,6 @@
           }
         },
         {
-          "name": "Process Deduction Batch",
-          "request": {
-            "method": "POST",
-            "header": [
-              { "key": "Authorization", "value": "Bearer {{authToken}}" },
-              { "key": "Content-Type", "value": "application/json" },
-              { "key": "Idempotency-Key", "value": "{{idempotencyKey}}", "disabled": true }
-            ],
-            "url": { "raw": "{{baseUrl}}/api/journal/process-batch", "host": ["{{baseUrl}}"], "path": ["api", "journal", "process-batch"] },
-            "body": {
-              "mode": "raw",
-              "raw": "{\n  \"paymentDate\": \"2026-04-01\",\n  \"batchPayments\": [\n    {\n      \"membershipNumber\": \"M12345\",\n      \"valueForPeriodSelected\": 5000\n    }\n  ]\n}"
-            }
-          }
-        },
-        {
           "name": "Claim Application Credit",
           "request": {
             "method": "POST",
