@@ -1202,3 +1202,47 @@ test("no direct batch posting remains: the handler and its separate posting func
   assert.ok(paths.length > 5, "the journal router was inspected");
   assert.ok(!paths.some((p) => /process-batch/i.test(String(p))), JSON.stringify(paths));
 });
+
+// ---- Intermittent 404 (found 2026-12-29 in a full run; fixed, not weakened): add-profile's push was
+// refused because an import was running, the import finished before the handler read why, and every
+// separate check then missed: 404 "not found" for an existing batch. Staged deterministically here.
+test("add-profile: an import that finishes right after the push was refused does not give 404; the payment is added once", { skip }, async () => {
+  const ref = "BR-ADD-IMPORT-RACE";
+  const id = await batchOf(ref, "add-import-race", 0);
+  await BatchDetail.updateOne({ _id: id, tenantId: TA }, { $set: { fileImportStatus: "importing", fileImportStartedAt: new Date() } });
+  const before = (await BatchDetail.findOne({ _id: id, tenantId: TA }).lean()).batchPayments.length;
+  const realUpdateOne = BatchDetail.updateOne;
+  let staged = false;
+  BatchDetail.updateOne = async function (filter, ...rest) {
+    const out = await realUpdateOne.call(this, filter, ...rest);
+    if (!staged && String(filter?._id) === String(id) && filter?.["batchPayments.idempotencyKey"]?.$ne && out.modifiedCount === 0) {
+      staged = true;
+      // the import completes between the refused push and the handler's look at why
+      await realUpdateOne.call(this, { _id: id, tenantId: TA }, { $set: { fileImportStatus: "completed" } });
+    }
+    return out;
+  };
+  let r;
+  try {
+    r = await addManual(id, ref, key("add-import-race-1"));
+  } finally {
+    BatchDetail.updateOne = realUpdateOne;
+  }
+  assert.ok(staged, "the race was staged");
+  assert.equal(r.status, 200, JSON.stringify(r.json));
+  const after = await BatchDetail.findOne({ _id: id, tenantId: TA }).lean();
+  assert.equal(after.batchPayments.length, before + 1);
+  assert.equal(after.batchPayments.filter((p) => p.idempotencyKey === key("add-import-race-1")).length, 1);
+  await BatchDetail.updateOne({ _id: id, tenantId: TA }, { $set: { batchStatus: "processed" } });
+});
+
+test("add-profile: an import still running is 503 BATCH_IMPORT_IN_PROGRESS and nothing is added", { skip }, async () => {
+  const ref = "BR-ADD-IMPORT-RUNNING";
+  const id = await batchOf(ref, "add-import-running", 0);
+  await BatchDetail.updateOne({ _id: id, tenantId: TA }, { $set: { fileImportStatus: "importing", fileImportStartedAt: new Date() } });
+  const before = (await BatchDetail.findOne({ _id: id, tenantId: TA }).lean()).batchPayments.length;
+  const r = await addManual(id, ref, key("add-import-running-1"));
+  assert.deepEqual([r.status, r.json?.code], [503, "BATCH_IMPORT_IN_PROGRESS"], JSON.stringify(r.json));
+  assert.equal((await BatchDetail.findOne({ _id: id, tenantId: TA }).lean()).batchPayments.length, before);
+  await BatchDetail.updateOne({ _id: id, tenantId: TA }, { $set: { fileImportStatus: "completed", batchStatus: "processed" } });
+});
