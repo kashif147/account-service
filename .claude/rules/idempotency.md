@@ -97,7 +97,23 @@ the progress count is written only after each chunk, so whether a payment posted
 or the permanent `processingFailedAt` marker (set by the job when it fails after posting began, never
 cleared), the queue update's filter also requires no marker, and both job paths exclude a marked
 batch: the cron's claim (`queued` -> `processing_in_progress`) and its `alreadyClaimed` load, and the
-consumer path's claim. Nothing is reversed, deleted or corrected; finance reviews such a batch's ledger entries. The
+consumer path's claim. Nothing is reversed, deleted or corrected; finance reviews such a batch's ledger entries. Interrupted processing
+(P0 containment, 2026-12-29; `services/batch.recovery.service.js`): every claim carries its own
+`processingClaimId`, and every worker write (posting start, per-payment progress, chunk counts, the
+final `processed`, the `failed` writes) is conditional on it. After each posted payment the worker bumps
+`processingProgressAt` and pushes the payment's reference (`postingRefs`: row, member, amount, docNo, GL
+id) in the same conditional update. A batch `processing_in_progress` with no progress for longer than
+`BATCH_PROCESS_LEASE_MS` (default 5 min, read at call time; legacy rows judged by `processingStartedAt`)
+is classified at the top of every cron tick by a compare-and-set on the claim and progress it was read
+with: `failed` + marker + `requiresReconciliation` + `processingInterruptedAt` + a reason saying whether
+posting had started and how many payments were recorded, an error log with
+`alert: "BATCH_PROCESSING_INTERRUPTED"` and a `batch.process.completed.v1` (failed, interrupted). It is
+never resumed. A worker that is still alive finds its claim gone at its next write and stops; at most the
+payment in flight posts, and its reference is still recorded (`afterInterruption: true`). The cron no
+longer waits behind a classified batch. A failed or marked batch also refuses `exclude-payments` and
+`resolve-exception` (409). Limits: a payment whose ledger entry was written but whose journal event then
+failed to publish counts as failed and is not in `postingRefs` (pre-existing: the row is reported failed
+although its entry exists). The
 permanent fix (durable per-payment posting keys with database-level protection over the GL entry and the
 balance update) is still open. Recovery: the
 creating request again (same tab), or delete the pending batch and create it again. Matrix:

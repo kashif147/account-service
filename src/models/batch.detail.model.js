@@ -68,6 +68,37 @@ const BatchDetailSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+    // Interrupted-processing containment (P0, owner 2026-12-29). Each claim of a batch for processing
+    // carries its own id; every write of the worker is conditional on it, so a worker whose batch was
+    // classified as interrupted cannot post on or overwrite the classification.
+    processingClaimId: { type: String, default: null },
+    // last payment progress of the current claim (set at claim, bumped after every posted payment)
+    processingProgressAt: { type: Date, default: null },
+    // set (conditionally on the claim) just before the first payment is posted
+    postingStartedAt: { type: Date, default: null },
+    processingFailureReason: { type: String, default: null },
+    processingInterruptedAt: { type: Date, default: null },
+    // a failed batch whose ledger entries finance has to review (never cleared automatically)
+    requiresReconciliation: { type: Boolean, default: false },
+    // one entry per posted payment, written as it is posted: the references finance reconciles with
+    postingRefs: {
+      type: [
+        {
+          _id: false,
+          index: Number,
+          rowIndex: Number,
+          membershipNumber: String,
+          amount: Number,
+          docNo: String,
+          glTransactionId: String,
+          postedAt: Date,
+          claimId: String,
+          // posted by a worker after its batch had been classified as interrupted (the one in flight)
+          afterInterruption: Boolean,
+        },
+      ],
+      default: undefined,
+    },
     totalTransactions: {
       type: Number,
       default: 0,

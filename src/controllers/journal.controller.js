@@ -1010,6 +1010,15 @@ function resolveBatchClearingCode(batchType) {
   return "1230";
 }
 
+/** The batch job's claim on a batch is gone (classified as interrupted): stop posting. */
+export class BatchClaimLostError extends Error {
+  constructor(batchDetailId) {
+    super(`Batch ${batchDetailId ?? ""} is no longer claimed by this worker (classified as interrupted); posting stopped`);
+    this.name = "BatchClaimLostError";
+    this.code = "BATCH_CLAIM_LOST";
+  }
+}
+
 /**
  * Process batch payments with clearing account mapping by batch type.
  * - deduction => 1230
@@ -1052,6 +1061,12 @@ export async function runProcessBatchPayments(
   const clearingCode = resolveBatchClearingCode(batchType);
   const results = [];
   const errors = [];
+  // Interrupted-processing containment (P0, 2026-12-29): optional hooks of the batch job. beforeFirstPost()
+  // and onPosted(ref) return false when the job's claim on the batch is gone (classified as interrupted):
+  // posting stops at once. Callers without hooks are unchanged.
+  const beforeFirstPost = typeof options.beforeFirstPost === "function" ? options.beforeFirstPost : null;
+  const onPosted = typeof options.onPosted === "function" ? options.onPosted : null;
+  let postingStarted = false;
 
   for (let i = 0; i < batchPayments.length; i++) {
     const row = batchPayments[i];
@@ -1084,6 +1099,11 @@ export async function runProcessBatchPayments(
       ...creditLines,
     ];
 
+    if (beforeFirstPost && !postingStarted) {
+      if (!(await beforeFirstPost())) throw new BatchClaimLostError(batchDetailId);
+      postingStarted = true;
+    }
+    let postedRef = null;
     try {
       const memoParts = [];
       if (batchName) memoParts.push(`Batch: ${batchName}`);
@@ -1118,6 +1138,15 @@ export async function runProcessBatchPayments(
         docNo: txn.docNo,
         id: txn._id,
       });
+      postedRef = {
+        index: i,
+        rowIndex,
+        membershipNumber: String(membershipNumber),
+        amount: amountNum,
+        docNo: txn.docNo,
+        glTransactionId: String(txn._id),
+        postedAt: new Date(),
+      };
     } catch (err) {
       errors.push({
         index: i,
@@ -1125,6 +1154,10 @@ export async function runProcessBatchPayments(
         membershipNumber,
         reason: err.message || "postBalancedJournal failed",
       });
+    }
+    // outside the per-row try: a lost claim stops the whole run (the reference is recorded either way)
+    if (postedRef && onPosted && !(await onPosted(postedRef))) {
+      throw new BatchClaimLostError(batchDetailId);
     }
   }
 
