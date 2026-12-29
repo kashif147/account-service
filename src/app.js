@@ -86,7 +86,7 @@ import {
 } from "./rabbitMQ/index.js";
 import {
   startBatchProcessingCron,
-  stopBatchProcessingCron,
+  drainBatchProcessing,
 } from "./services/batch.processing.cron.service.js";
 import {
   startDirectDebitPrepareCron,
@@ -149,7 +149,8 @@ if (process.env.NODE_ENV !== "test") {
 // Graceful shutdown
 process.on("SIGTERM", async () => {
   logger.info("SIGTERM received, shutting down gracefully...");
-  stopBatchProcessingCron();
+  // the running batch stops at a payment boundary and gets a guarded retry after the restart (c2)
+  await drainBatchProcessing();
   stopOutboxRelay();
   stopAuthorisationExpiryCron();
   if (eventSystemInitialized) {
@@ -160,7 +161,8 @@ process.on("SIGTERM", async () => {
 
 process.on("SIGINT", async () => {
   logger.info("SIGINT received, shutting down gracefully...");
-  stopBatchProcessingCron();
+  // the running batch stops at a payment boundary and gets a guarded retry after the restart (c2)
+  await drainBatchProcessing();
   stopOutboxRelay();
   stopAuthorisationExpiryCron();
   if (eventSystemInitialized) {
@@ -359,7 +361,8 @@ app.use(errorHandler);
 // Graceful shutdown
 process.on("SIGTERM", async () => {
   logger.info("SIGTERM received, shutting down gracefully");
-  stopBatchProcessingCron();
+  // the running batch stops at a payment boundary and gets a guarded retry after the restart (c2)
+  await drainBatchProcessing();
   stopOutboxRelay();
   stopAuthorisationExpiryCron();
   stopDirectDebitPrepareCron();
@@ -369,7 +372,8 @@ process.on("SIGTERM", async () => {
 
 process.on("SIGINT", async () => {
   logger.info("SIGINT received, shutting down gracefully");
-  stopBatchProcessingCron();
+  // the running batch stops at a payment boundary and gets a guarded retry after the restart (c2)
+  await drainBatchProcessing();
   stopOutboxRelay();
   stopAuthorisationExpiryCron();
   stopDirectDebitPrepareCron();

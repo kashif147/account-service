@@ -1,6 +1,7 @@
 import BatchDetail from "../models/batch.detail.model.js";
 import { randomUUID } from "node:crypto";
-import { runBatchProcessing } from "./batch.process.job.service.js";
+import { runBatchProcessing, requestBatchShutdown } from "./batch.process.job.service.js";
+import { claimDueRecovery, RECOVERY_PENDING } from "./batch.guardedRecovery.service.js";
 import { recoverInterruptedBatches } from "./batch.recovery.service.js";
 import logger from "../config/logger.js";
 import { ensureLedgerIntegrity } from "./ledgerIntegrityGate.service.js";
@@ -12,6 +13,8 @@ let timer = null;
 let ticking = false;
 // the claim of the run this cron started and is still awaiting (null when none)
 let runningClaim = null;
+// that run's promise (graceful shutdown waits for it)
+let runningRun = null;
 
 // Exported for tests (the cron path claims and loads with alreadyClaimed).
 export async function tick() {
@@ -34,9 +37,11 @@ export async function tick() {
       if (stillOwned) return;
       runningClaim = null;
     }
+    // a protocol-2 batch waiting for its guarded retry does not hold the queue
     const inProgressBatch = await BatchDetail.findOne({
       isDeleted: false,
       batchStatus: "processing_in_progress",
+      recoveryState: { $ne: RECOVERY_PENDING },
     })
       .select("_id")
       .lean();
@@ -49,7 +54,11 @@ export async function tick() {
       return;
     }
     myClaim = randomUUID();
-    next = await BatchDetail.findOneAndUpdate(
+    // a due guarded retry first (increment c2): its recovery claim is replaced by this run's claim
+    next = await claimDueRecovery({ claimId: myClaim });
+    if (next) {
+      logger.warn({ alert: "BATCH_RECOVERY_RESUMED", batchDetailId: String(next._id), attempt: next.recoveryAttempts }, "[BatchCron] resuming an interrupted protocol-2 batch");
+    } else next = await BatchDetail.findOneAndUpdate(
       {
         isDeleted: false,
         batchStatus: "queued",
@@ -82,12 +91,14 @@ export async function tick() {
     ticking = false;
   }
 
+  if (!next || runningClaim !== myClaim) return;
   try {
     const batchId = String(next._id);
-    const result = await runBatchProcessing(batchId, next.tenantId || null, {
+    runningRun = runBatchProcessing(batchId, next.tenantId || null, {
       alreadyClaimed: true,
       claimId: myClaim,
     });
+    const result = await runningRun;
     if (!result.success) {
       logger.warn(
         { batchDetailId: batchId, message: result.message },
@@ -97,7 +108,10 @@ export async function tick() {
   } catch (error) {
     logger.error({ err: error.message }, "[BatchCron] run failed");
   } finally {
-    if (runningClaim === myClaim) runningClaim = null;
+    if (runningClaim === myClaim) {
+      runningClaim = null;
+      runningRun = null;
+    }
   }
 }
 
@@ -117,4 +131,22 @@ export function stopBatchProcessingCron() {
   clearInterval(timer);
   timer = null;
   logger.info("[BatchCron] stopped");
+}
+
+/**
+ * Graceful shutdown (c2): stop claiming, ask the running batch to stop at its next payment boundary and
+ * wait for it (at most timeoutMs). The stopped batch gets a guarded retry after the restart.
+ */
+export async function drainBatchProcessing({ timeoutMs = 15000 } = {}) {
+  stopBatchProcessingCron();
+  requestBatchShutdown();
+  const run = runningRun;
+  if (!run) return { drained: true, running: false };
+  let timedOut = false;
+  await Promise.race([
+    run.catch(() => null),
+    new Promise((r) => setTimeout(() => { timedOut = true; r(); }, timeoutMs).unref?.()),
+  ]);
+  logger.info({ timedOut }, "[BatchCron] drained the running batch for shutdown");
+  return { drained: !timedOut, running: true };
 }

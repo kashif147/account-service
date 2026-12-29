@@ -13,6 +13,24 @@ import {
 import logger from "../config/logger.js";
 import { ensureLedgerIntegrity } from "./ledgerIntegrityGate.service.js";
 import { BATCH_VALIDATION_FAILED, findPostedTraces, legacyBatchLedgerEntries } from "./batch.validation.service.js";
+import { scheduleRecoveryOrFreeze } from "./batch.guardedRecovery.service.js";
+
+// Graceful shutdown (c2): the running batch stops at the next payment boundary (no transaction left open)
+// and gets a guarded retry like any other interruption.
+let shutdownRequested = false;
+export function requestBatchShutdown() {
+  shutdownRequested = true;
+}
+/** Tests only. */
+export function resetBatchShutdown() {
+  shutdownRequested = false;
+}
+class BatchShutdownError extends Error {
+  constructor() {
+    super("graceful shutdown: stopped at a payment boundary");
+    this.name = "BatchShutdownError";
+  }
+}
 import { publisher } from "../rabbitMQ/index.js";
 
 const PROCESS_BATCH_CHUNK_SIZE =
@@ -215,6 +233,8 @@ export async function runBatchProcessing(
         ...(interrupted ? { processingInterruptedAt: now } : {}),
         processingFailureReason: `${alert}: ${reason}`,
         requiresReconciliation: true,
+        recoveryState: null,
+        recoveryNotBefore: null,
         totalTransactions,
         ...(c.processed != null ? { processedTransactions: c.processed, failedTransactions: c.failed } : {}),
       },
@@ -332,6 +352,7 @@ export async function runBatchProcessing(
   const errors = [];
   try {
     for (let i = 0; i < batchPayments.length; i += 1) {
+      if (shutdownRequested) throw new BatchShutdownError();
       const payment = batchPayments[i];
       const out = await postBatchPaymentV2({ batch, claimId, payment, index: i, paymentDate });
       if (out.state === "posted") results.push({ index: i, paymentId: String(payment._id), docNo: out.docNo, replayed: out.replayed });
@@ -362,6 +383,8 @@ export async function runBatchProcessing(
     $set: {
       batchStatus: "processed",
       processingCompletedAt: new Date(),
+      recoveryState: null,
+      recoveryNotBefore: null,
       totalTransactions,
       processedTransactions: c.processed,
       failedTransactions: c.failed,
@@ -392,6 +415,24 @@ export async function runBatchProcessing(
     }
     if (err instanceof BatchIntegrityError) return stop("integrity", err.message);
     if (err instanceof BatchPostingRefusedError) return stop("refused", err.message);
+    // recoverable (transactions unavailable, an unresolved commit, a shutdown, any other error):
+    // a guarded retry (at most 3, reconciled first), or frozen when exhausted or inconsistent
+    if (owned.postingProtocol === BATCH_POSTING_PROTOCOL) {
+      const cause = err?.message || String(err);
+      const out = await scheduleRecoveryOrFreeze({
+        batchDetailId,
+        claimId,
+        cause,
+        publish: (eventType, b, payload) => event(eventType, payload),
+      }).catch((e) => ({ outcome: "error", error: e }));
+      const c = await counts().catch(() => ({ processed: 0, failed: 0 }));
+      if (out.outcome === "scheduled") {
+        return { success: false, interrupted: true, recoveryScheduled: true, recoveryAttempt: out.attempt, message: cause, ...c };
+      }
+      if (out.outcome === "frozen") return { success: false, code: out.code, message: cause, ...c };
+      if (out.outcome === "lost") return { success: false, interrupted: true, message: "claim lost", ...c };
+      // the recovery could not be recorded: freeze (fail safe)
+    }
     return stop("interrupted", err?.message || String(err), { interrupted: true });
   }
 }

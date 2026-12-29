@@ -86,6 +86,16 @@ const BatchDetailSchema = new mongoose.Schema(
     postingProtocol: { type: Number, default: null },
     // refused before any posting started (batch.validation.service.js): own status "validation_failed",
     // no processingFailedAt marker; finance may reset it to pending once nothing posted is established
+    // guarded automatic recovery of interrupted protocol-2 batches (batch.guardedRecovery.service.js):
+    // persisted attempt count, delayed retry, history (no member data)
+    recoveryAttempts: { type: Number, default: 0 },
+    recoveryState: { type: String, default: null },
+    recoveryNotBefore: { type: Date, default: null },
+    recoveryLastReason: { type: String, default: null },
+    recoveryHistory: {
+      type: [{ _id: false, at: Date, attempt: Number, cause: String, outcome: String }],
+      default: [],
+    },
     validationFailedAt: { type: Date, default: null },
     validationFailureCode: { type: String, default: null },
     validationResets: {
