@@ -1,5 +1,4 @@
 import BatchDetail from "../models/batch.detail.model.js";
-import GLTransaction from "../models/glTransaction.model.js";
 import { randomUUID } from "node:crypto";
 import { BatchClaimLostError } from "../controllers/journal.controller.js";
 import {
@@ -13,6 +12,7 @@ import {
 } from "./batch.posting.v2.service.js";
 import logger from "../config/logger.js";
 import { ensureLedgerIntegrity } from "./ledgerIntegrityGate.service.js";
+import { BATCH_VALIDATION_FAILED, findPostedTraces, legacyBatchLedgerEntries } from "./batch.validation.service.js";
 import { publisher } from "../rabbitMQ/index.js";
 
 const PROCESS_BATCH_CHUNK_SIZE =
@@ -62,19 +62,6 @@ export async function publishBatchProgressEvent({
 /**
  * Background job: process batch detail chunks via in-process journal posting.
  */
-const escapeRegex = (v) => String(v).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
-/** Old-protocol (random docNo) ledger entries whose memo names this batch's reference. */
-async function legacyBatchLedgerEntries(tenantId, batch) {
-  const ref = String(batch?.referenceNumber || "").trim();
-  if (!ref) return 0;
-  return GLTransaction.countDocuments({
-    tenantId,
-    docNo: { $regex: "^batch-(?!v2-)" },
-    memo: { $regex: `Ref: ${escapeRegex(ref)}( \\||$)` },
-  });
-}
-
 export async function runBatchProcessing(
   batchDetailId,
   tenantId = null,
@@ -197,40 +184,6 @@ export async function runBatchProcessing(
   const batchPayments = Array.isArray(batch.batchPayments)
     ? batch.batchPayments
     : [];
-  if (batchPayments.length === 0) {
-    await BatchDetail.updateOne(
-      owned,
-      {
-        $set: {
-          batchStatus: "failed",
-          processingFailureReason: "Batch has no batchPayments to process",
-          processingCompletedAt: new Date(),
-          totalTransactions: 0,
-          processedTransactions: 0,
-          failedTransactions: 0,
-        },
-      }
-    );
-    await publishBatchProgressEvent({
-      eventType: "batch.process.completed.v1",
-      tenantId: tenantId || batch.tenantId || null,
-      batchDetailId,
-      queuedBy: batch.queuedBy,
-      createdBy: batch.createdBy,
-      batchName: batch.description || "",
-      referenceNumber: batch.referenceNumber || "",
-      description: batch.description || "",
-      payload: {
-        status: "failed",
-        processedTransactions: 0,
-        failedTransactions: 0,
-        totalTransactions: 0,
-        message: "Batch has no batchPayments to process",
-      },
-    });
-    return { success: false, message: "Batch has no batchPayments to process" };
-  }
-
   const totalTransactions = batchPayments.length;
   const progressEvery = Math.max(1, PROCESS_BATCH_CHUNK_SIZE);
   const event = (eventType, payload) =>
@@ -253,7 +206,7 @@ export async function runBatchProcessing(
   const stop = async (kind, reason, { interrupted = false } = {}) => {
     const c = await counts().catch(() => ({ processed: null, failed: null }));
     const now = new Date();
-    const alert = kind === "integrity" ? "BATCH_INTEGRITY_FAILURE" : kind === "ids" ? "BATCH_PAYMENT_IDS_INVALID" : kind === "refused" ? "BATCH_POSTING_REFUSED" : "BATCH_PROCESSING_INTERRUPTED";
+    const alert = kind === "integrity" ? "BATCH_INTEGRITY_FAILURE" : kind === "refused" ? "BATCH_POSTING_REFUSED" : "BATCH_PROCESSING_INTERRUPTED";
     const r = await BatchDetail.updateOne(owned, {
       $set: {
         batchStatus: "failed",
@@ -261,8 +214,7 @@ export async function runBatchProcessing(
         processingCompletedAt: now,
         ...(interrupted ? { processingInterruptedAt: now } : {}),
         processingFailureReason: `${alert}: ${reason}`,
-        // nothing was posted when the payment ids are refused before posting
-        requiresReconciliation: kind !== "ids",
+        requiresReconciliation: true,
         totalTransactions,
         ...(c.processed != null ? { processedTransactions: c.processed, failedTransactions: c.failed } : {}),
       },
@@ -281,6 +233,58 @@ export async function runBatchProcessing(
     });
     return { success: false, code: alert, message: reason, processed: c.processed ?? 0, failed: c.failed ?? 0 };
   };
+
+  // Refused before any financial posting starts (owner 2026-12-29): its own status, no permanent
+  // failure marker, no reconciliation flag, never returned to pending automatically (finance may reset
+  // it: batch.validation.service.js). Only once nothing posted is positively established; when that is
+  // contradicted or cannot be read, the batch is stopped and frozen for reconciliation instead.
+  const validationFail = async (code, reason) => {
+    let traces;
+    try {
+      const fresh = await BatchDetail.findOne(owned).select("_id referenceNumber postingStartedAt postingRefs").read("primary").lean();
+      if (!fresh) return { success: false, interrupted: true, message: "claim lost", processed: 0, failed: 0 };
+      traces = await findPostedTraces(ledgerTenantId, fresh);
+    } catch (err) {
+      return stop("integrity", `${code}: ${reason}; whether anything was posted could not be established (${err?.message || err})`);
+    }
+    if (traces.length) return stop("integrity", `${code}: ${reason}; but ${traces.join(", ")}`);
+    const now = new Date();
+    const message = `${code}: ${reason}`;
+    const r = await BatchDetail.updateOne(
+      { ...owned, postingStartedAt: null },
+      {
+        $set: {
+          batchStatus: BATCH_VALIDATION_FAILED,
+          validationFailedAt: now,
+          validationFailureCode: code,
+          processingFailureReason: message,
+          processingCompletedAt: now,
+          requiresReconciliation: false,
+          totalTransactions,
+          processedTransactions: 0,
+          failedTransactions: 0,
+        },
+      }
+    );
+    if (r.matchedCount !== 1) {
+      logger.warn({ batchDetailId, claimId }, "[BatchProcessJob] claim lost before the validation failure was recorded");
+      return { success: false, interrupted: true, message, processed: 0, failed: 0 };
+    }
+    logger.warn({ alert: code, batchDetailId, tenantId: ledgerTenantId, claimId, reason }, "[BatchProcessJob] batch failed validation before posting; nothing posted");
+    // consumers read status "failed" (notification-service says "completed" for anything else)
+    await event("batch.process.completed.v1", {
+      status: "failed",
+      batchStatus: BATCH_VALIDATION_FAILED,
+      code,
+      processedTransactions: 0,
+      failedTransactions: 0,
+      totalTransactions,
+      message: `Batch validation failed before posting; nothing was posted. ${reason}`,
+    });
+    return { success: false, code, validationFailed: true, message: reason, processed: 0, failed: 0 };
+  };
+
+  if (batchPayments.length === 0) return validationFail("BATCH_EMPTY", "the batch has no payments to process");
 
   // Protocol 2 (permanent posting protection): a batch whose processing never began under the old
   // protocol is processed under protocol 2; an old-protocol batch that already began posting stays frozen.
@@ -306,7 +310,7 @@ export async function runBatchProcessing(
 
   // every payment carries its own distinct id: it is the posting key
   const idProblem = checkPaymentIds(batchPayments);
-  if (idProblem) return stop("ids", idProblem);
+  if (idProblem) return validationFail("BATCH_PAYMENT_IDS_INVALID", idProblem);
 
   // whatever is already posted for this batch must be consistent before anything more is posted
   const before = await checkBatchPostingIntegrity(batch);

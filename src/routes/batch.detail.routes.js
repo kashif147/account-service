@@ -2,6 +2,7 @@ import express from "express";
 import { ensureAuthenticated, tenantContextWarn } from "../middlewares/auth.js";
 import { defaultPolicyMiddleware } from "../middlewares/policy.middleware.js";
 import { requireCrmUser } from "../middlewares/callerScope.middleware.js";
+import { requireFinanceWrite } from "../middlewares/financePermission.middleware.js";
 import { uploadSingleOptional } from "../middlewares/upload.mw.js";
 import {
   createBatchDetail,
@@ -13,6 +14,7 @@ import {
   addPaymentToBatch,
   excludeBatchPaymentsToExceptions,
   processBatchDetail,
+  resetBatchValidation,
   getBatchQueueStats,
 } from "../controllers/batch.detail.controller.js";
 
@@ -71,6 +73,15 @@ router.post(
   requireCrm,
   defaultPolicyMiddleware.requirePermission("accounts.journals", "create"),
   processBatchDetail
+);
+
+// finance resets a batch that failed validation before posting (nothing posted is re-established first)
+router.post(
+  "/reset-validation/:batchDetailId",
+  requireCrm,
+  defaultPolicyMiddleware.requirePermission("accounts.journals", "create"),
+  requireFinanceWrite,
+  resetBatchValidation
 );
 
 router.delete(

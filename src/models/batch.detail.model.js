@@ -84,6 +84,24 @@ const BatchDetailSchema = new mongoose.Schema(
     // one transaction per payment with its durable posting state (batchPaymentPostings), the claim fence
     // and a deterministic docNo (services/batch.posting.v2.service.js). Set when processing starts.
     postingProtocol: { type: Number, default: null },
+    // refused before any posting started (batch.validation.service.js): own status "validation_failed",
+    // no processingFailedAt marker; finance may reset it to pending once nothing posted is established
+    validationFailedAt: { type: Date, default: null },
+    validationFailureCode: { type: String, default: null },
+    validationResets: {
+      type: [
+        {
+          _id: false,
+          at: Date,
+          by: String,
+          reason: String,
+          code: String,
+          failureReason: String,
+          failedAt: Date,
+        },
+      ],
+      default: [],
+    },
     // written ahead: one entry per payment, with the docNo it is posted under, recorded (conditionally on
     // the claim) BEFORE it is posted. Whether it reached the ledger is looked up by docNo (the
     // classification does so); these are the references finance reconciles with.
