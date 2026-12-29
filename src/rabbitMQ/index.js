@@ -489,6 +489,12 @@ export async function setupConsumers() {
           tenantId || null,
           {}
         );
+        if (result.code === "LEDGER_INTEGRITY_UNCONFIRMED") {
+          // deferred, not failed: nothing was claimed or posted and the batch stays queued for the cron,
+          // so no completion event (it would tell finance users the batch failed)
+          logger.error({ batchDetailId, alert: "LEDGER_INTEGRITY_UNCONFIRMED" }, "[BatchProcess] deferred: ledger integrity not confirmed");
+          return;
+        }
         await publisher.publish(
           BATCH_PROCESS_EVENTS.BATCH_PROCESS_COMPLETED,
           {

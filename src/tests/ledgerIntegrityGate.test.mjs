@@ -129,3 +129,19 @@ test("the gate is checked before every ledger transaction (source check)", async
   const fn = src.slice(src.indexOf("export async function withLedgerTransaction("));
   assert.ok(fn.indexOf("await assertLedgerIntegrity()") < fn.indexOf("mongoose.startSession()"));
 });
+
+test("consumer path: a gate deferral publishes no completion event (source check)", async () => {
+  const fs = await import("node:fs");
+  const src = fs.readFileSync(new URL("../rabbitMQ/index.js", import.meta.url), "utf8");
+  const call = src.indexOf("const result = await runBatchProcessing(");
+  const deferral = src.indexOf('result.code === "LEDGER_INTEGRITY_UNCONFIRMED"', call);
+  const publish = src.indexOf("BATCH_PROCESS_EVENTS.BATCH_PROCESS_COMPLETED", call);
+  assert.ok(call > 0 && deferral > call && deferral < publish);
+  assert.match(src.slice(deferral, publish), /return;/);
+});
+
+test("the gate is checked at startup (connectDB)", async () => {
+  const fs = await import("node:fs");
+  const src = fs.readFileSync(new URL("../config/db.js", import.meta.url), "utf8");
+  assert.match(src, /ensureLedgerIntegrity\(\{ force: true \}\)/);
+});
