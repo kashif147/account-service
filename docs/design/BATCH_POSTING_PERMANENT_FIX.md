@@ -302,6 +302,11 @@ filters) is enumerated in the increment's PR and mapped (CRM shows "Queued" / "P
 runs the claim filters of the earlier released images against a `queued_v2` batch to prove none matches.
 Protocol-1 batches keep their status values and stay frozen as today.
 
+**Revision note (2026-12-29, pending owner decision):** the earlier images' queue endpoint queues any status
+it does not recognise, so an in-flight `processing_v2` batch could be re-queued and posted again under the
+rollback image. `BATCH_POSTING_ROLLBACK_PLAN.md` section 4 proposes keeping `processing_in_progress`
+(+ `postingProtocol: 2`) for in-flight and recovery-pending batches instead; `queued_v2` becomes optional.
+
 ### 2.14 Fail-closed gates before enabling financial processing
 
 - Unique indexes are confirmed (listed and compared, never assumed from `autoIndex`, which is off in
