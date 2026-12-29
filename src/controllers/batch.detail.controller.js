@@ -523,6 +523,67 @@ export async function getBatchDetailById(req, res) {
   }
 }
 
+/**
+ * A batch's most recent Manual Payment Entry payments (Option B, 2026-12-29): lets the drawer show
+ * whether an uncertain submission was added. Only entries added through Manual Payment Entry (they
+ * carry an idempotency key); the key itself is never returned. Newest first; entries added before
+ * this change have no addedAt and come last.
+ */
+export async function getRecentManualPayments(req, res) {
+  try {
+    const tenantId = trustedTenantId(req);
+    if (!tenantId) return rejectMissingTenant(res);
+    const { batchDetailId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(batchDetailId)) {
+      return res.status(404).json({ success: false, message: "Batch detail not found" });
+    }
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 10, 1), 50);
+    const batch = await BatchDetail.findOne(
+      { _id: batchDetailId, tenantId, isDeleted: false },
+      {
+        batchStatus: 1,
+        "batchPayments.idempotencyKey": 1,
+        "batchPayments.membershipNumber": 1,
+        "batchPayments.fullName": 1,
+        "batchPayments.fileRow.fullName": 1,
+        "batchPayments.fileRow.valueForPeriodSelected": 1,
+        "batchPayments.addedAt": 1,
+        "batchPayments.addedBy": 1,
+      },
+    ).lean();
+    if (!batch) {
+      return res.status(404).json({ success: false, message: "Batch detail not found" });
+    }
+    const me = String(req.user?.userId || req.user?.id || req.user?.sub || "");
+    const manual = (batch.batchPayments || []).filter((p) => p?.idempotencyKey);
+    const time = (p) => (p.addedAt ? new Date(p.addedAt).getTime() : -1);
+    const recent = manual
+      .map((p, i) => ({ p, i }))
+      .sort((a, b) => time(b.p) - time(a.p) || b.i - a.i)
+      .slice(0, limit)
+      .map(({ p }) => p);
+    const names = new Map();
+    for (const id of new Set(recent.map((p) => p.addedBy).filter(Boolean))) {
+      names.set(id, await resolveCreatedByName(id, tenantId));
+    }
+    return res.json({
+      data: recent.map((p) => ({
+        membershipNumber: p.membershipNumber ?? null,
+        memberName: p.fullName || p.fileRow?.fullName || null,
+        amountCents: Number.isSafeInteger(p.fileRow?.valueForPeriodSelected) ? p.fileRow.valueForPeriodSelected : null,
+        addedAt: p.addedAt ?? null,
+        addedBy: p.addedBy ? names.get(p.addedBy) ?? null : null,
+        addedByMe: Boolean(me && p.addedBy === me),
+      })),
+      totalManualPayments: manual.length,
+      batchStatus: batch.batchStatus ?? null,
+    });
+  } catch (error) {
+    logger.error({ err: error.message }, "[BatchDetail] getRecentManualPayments");
+    return res.status(500).json({ success: false, message: "Failed to load recent payments" });
+  }
+}
+
 export async function getAllBatchDetails(req, res) {
   try {
     if (req.user?.userType !== "CRM") {
@@ -539,6 +600,12 @@ export async function getAllBatchDetails(req, res) {
     const skip = (page - 1) * limit;
 
     const query = { tenantId, isDeleted: false };
+    // Option B (2026-12-29): `mine=1` lists only the caller's own batches; `summary=1` leaves out the
+    // payment and exception rows (Create Batch Payment's "recently created" list)
+    if (String(req.query.mine ?? "") === "1") {
+      query.createdBy = String(req.user?.userId || req.user?.id || req.user?.sub || "") || "__no_caller__";
+    }
+    const summaryOnly = String(req.query.summary ?? "") === "1";
 
     const rawTypeFilter = req.query.batchType ?? req.query.type;
     if (rawTypeFilter) {
@@ -559,7 +626,7 @@ export async function getAllBatchDetails(req, res) {
     }
 
     const [batches, total] = await Promise.all([
-      BatchDetail.find(query)
+      BatchDetail.find(query, summaryOnly ? { batchPayments: 0, batchExceptions: 0, idempotencyKey: 0, idempotencyFingerprint: 0 } : undefined)
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(limit)
@@ -1097,6 +1164,8 @@ export async function addPaymentToBatch(req, res) {
     const paymentEntry =
       batchPaymentProcess.buildBatchPaymentEntryFromProfile(profile, fileRow);
     paymentEntry.idempotencyKey = idempotencyKey;
+    paymentEntry.addedAt = new Date();
+    paymentEntry.addedBy = String(req.user?.userId || req.user?.id || req.user?.sub || "") || undefined;
     // never while the batch's file is being imported: the import replaces the batch's rows as a
     // whole and would drop this payment (an import stopped by a restart no longer blocks it)
     const pushed = await BatchDetail.updateOne(

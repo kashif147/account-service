@@ -37,6 +37,11 @@ details arrive: the key is retired for good (any later use, the original details
 release (`pending` -> `released`) are compare-and-set on status + claimId, so exactly one wins; a
 request that was only slow and pushes its payment after the release fails its completion and pulls
 the payment back out (`$pull` by key) before answering 409. A completed key is never released.
+Recovery visibility (Option B, 2026-12-29): new Manual Payment entries carry `addedAt` and `addedBy`
+(user id); `GET /batch-details/:id/recent-manual-payments?limit=` (CRM + `accounts.journals:read`,
+tenant-scoped) lists a batch's Manual Payment entries newest first (member, amountCents, when, by whom,
+`addedByMe`; never the key), and `GET /batch-details?mine=1&summary=1` lists the caller's own batches
+without their payment rows (Create Batch Payment's recent batches).
 Remaining window: such a pulled payment exists for the milliseconds between its push and its pull. The HTTP
 server listens before `connectDB` ends, so the handler fails closed: until the unique index is
 confirmed (`ensureIdempotencyIndexes()`, also retried on demand) it returns 503

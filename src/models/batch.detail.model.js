@@ -120,6 +120,10 @@ const BatchDetailSchema = new mongoose.Schema(
         // Manual Payment Entry only: the request's idempotency key. add-profile pushes an entry
         // only when no entry of the batch carries the same key (atomic, one document).
         idempotencyKey: { type: String, default: undefined },
+        // Manual Payment Entry only (Option B, 2026-12-29): when and by whom (user id) it was added,
+        // so the drawer can show recent entries; entries added before carry neither.
+        addedAt: { type: Date, default: undefined },
+        addedBy: { type: String, default: undefined },
         fileRow: {
           membershipNumber: { type: String, default: null, trim: true },
           lastName: { type: String, default: null, trim: true },

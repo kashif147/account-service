@@ -8,6 +8,7 @@ import {
   deleteBatchDetail,
   getBatchDetailById,
   getAllBatchDetails,
+  getRecentManualPayments,
   resolveBatchException,
   addPaymentToBatch,
   excludeBatchPaymentsToExceptions,
@@ -77,6 +78,13 @@ router.delete(
   requireCrm,
   defaultPolicyMiddleware.requirePermission("accounts.journals", "create"),
   deleteBatchDetail
+);
+
+router.get(
+  "/:batchDetailId/recent-manual-payments",
+  requireCrm,
+  defaultPolicyMiddleware.requirePermission("accounts.journals", "read"),
+  getRecentManualPayments
 );
 
 router.get(

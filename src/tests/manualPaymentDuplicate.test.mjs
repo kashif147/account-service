@@ -405,3 +405,60 @@ test("retried submission, then batch processing: ledger and member balance poste
   const sum = (dc) => lines.filter((l) => l.dc === dc).reduce((s, l) => s + l.amount, 0);
   assert.deepEqual([txns.length, sum("D"), sum("C"), (await credit()) - before], [1, 1515, 1515, -1515]);
 });
+
+// ---- Option B (owner, 2026-12-29): the drawer can show a batch's recent Manual Payment entries
+const ADD_READ_A = bearer(TA, ["accounts.journals:create", "accounts.journals:read"]);
+async function getJson(path, auth = ADD_READ_A) {
+  const res = await fetch(`http://127.0.0.1:${appServer.address().port}/api/batch-details${path}`, { headers: { authorization: auth } });
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch { /* not json */ }
+  return { status: res.status, json, text };
+}
+
+test("recent Manual Payment entries: newest first, who and when, never the key; file rows left out", { skip }, async () => {
+  const b = await newBatch();
+  // a file row (no key) and a Manual Payment entry added before this change (no addedAt)
+  await BatchDetail.updateOne({ _id: b.id, tenantId: TA }, { $push: { batchPayments: { $each: [
+    { profileId: PROFILE_ID, membershipNumber: "B00001", fileRow: { valueForPeriodSelected: 999 } },
+    { profileId: PROFILE_ID, membershipNumber: "B00002", idempotencyKey: key("old-entry"), fileRow: { fullName: "Old Example", valueForPeriodSelected: 500 } },
+  ] } } });
+  assert.equal((await post(b.id, body(b, 1100, key("recent-1")), ADD_READ_A)).status, 200);
+  assert.equal((await post(b.id, body(b, 1200, key("recent-2")), bearer(TA, ["accounts.journals:create"], "staff-2"))).status, 200);
+  const r = await getJson(`/${b.id}/recent-manual-payments`);
+  assert.equal(r.status, 200, r.text);
+  assert.deepEqual(r.json.data.map((e) => [e.amountCents, e.addedByMe]), [[1200, false], [1100, true], [500, false]]);
+  assert.equal(r.json.totalManualPayments, 3);
+  assert.equal(r.json.data[2].addedAt, null);
+  assert.ok(r.json.data[0].addedAt && r.json.data[1].addedAt);
+  assert.deepEqual(Object.keys(r.json.data[0]).sort(), ["addedAt", "addedBy", "addedByMe", "amountCents", "memberName", "membershipNumber"]);
+  assert.ok(!r.text.includes("test-key-"), "keys are never returned");
+  const stored = (await entries(b)).filter((p) => p.addedAt);
+  assert.deepEqual(stored.map((p) => p.addedBy).sort(), ["staff-1", "staff-2"]);
+  const one = await getJson(`/${b.id}/recent-manual-payments?limit=1`);
+  assert.deepEqual(one.json.data.map((e) => e.amountCents), [1200]);
+});
+
+test("recent Manual Payment entries are tenant-scoped and need accounts.journals:read as a CRM user", { skip }, async () => {
+  const b = await newBatch();
+  assert.equal((await post(b.id, body(b, 1300, key("recent-scope")), ADD_READ_A)).status, 200);
+  assert.equal((await getJson(`/${b.id}/recent-manual-payments`, bearer(TB, ["accounts.journals:read"]))).status, 404);
+  assert.equal((await getJson(`/${b.id}/recent-manual-payments`, CRM_A)).status, 403); // create only, no read
+  assert.equal((await getJson(`/${b.id}/recent-manual-payments`, PORTAL_A)).status, 403);
+  assert.equal((await getJson(`/not-an-id/recent-manual-payments`)).status, 404);
+});
+
+test("batch list: mine=1 lists only the caller's batches, summary=1 leaves out payment rows and keys", { skip }, async () => {
+  const mineBatch = await newBatch();
+  await BatchDetail.updateOne({ _id: mineBatch.id, tenantId: TA }, { $set: { createdBy: "staff-9", idempotencyKey: key("list-mine") } });
+  assert.equal((await post(mineBatch.id, body(mineBatch, 1400, key("list-entry")), ADD_READ_A)).status, 200);
+  const r = await getJson("/?mine=1&summary=1&limit=5", bearer(TA, ["accounts.journals:read"], "staff-9"));
+  assert.equal(r.status, 200, r.text);
+  assert.deepEqual(r.json.data.map((x) => String(x._id)), [mineBatch.id]);
+  assert.equal(r.json.data[0].batchPayments, undefined);
+  assert.equal(r.json.data[0].batchExceptions, undefined);
+  assert.ok(!r.text.includes("test-key-"));
+  const full = await getJson("/?limit=500", bearer(TA, ["accounts.journals:read"], "staff-9"));
+  assert.ok(full.json.data.length > 1, "without mine=1 the list is unchanged");
+  assert.ok(full.json.data.some((x) => Array.isArray(x.batchPayments) && x.batchPayments.length));
+});
