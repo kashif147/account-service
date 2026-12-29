@@ -42,6 +42,13 @@ Recovery visibility (Option B, 2026-12-29): new Manual Payment entries carry `ad
 tenant-scoped) lists a batch's Manual Payment entries newest first (member, amountCents, when, by whom,
 `addedByMe`; never the key), and `GET /batch-details?mine=1&summary=1` lists the caller's own batches
 without their payment rows (Create Batch Payment's recent batches).
+Possible duplicates (Option C, 2026-12-29): a NEW key whose payment matches another Manual Payment
+entry of the same batch (same member and amountCents) is answered 409 `POSSIBLE_DUPLICATE` with
+`possibleDuplicate` {kind, count, membershipNumber, amountCents, addedAt, addedBy, addedByMe}; nothing
+is added and the key is not claimed. `confirmPossibleDuplicate: true` adds it (a warning, never a
+refusal). A known key is answered by its record first (replay / 409), never warned; file rows are not
+compared. Two concurrent unconfirmed identical submissions with different keys can both pass the check
+(advisory only).
 Remaining window: such a pulled payment exists for the milliseconds between its push and its pull. The HTTP
 server listens before `connectDB` ends, so the handler fails closed: until the unique index is
 confirmed (`ensureIdempotencyIndexes()`, also retried on demand) it returns 503
@@ -82,6 +89,11 @@ The first request's own answer for a failed import is 201 with `code: "BATCH_IMP
 `data.fileImportStatus: "failed"` (the CRM keeps the key, so submitting again re-runs the import).
 A batch whose import is `importing` or `failed` is never queued for processing
 (`POST /batch-details/process/:id`: 409 `BATCH_IMPORT_INCOMPLETE`, also checked in the queue
-update's filter); batches created before the fix carry no status and are unaffected. Recovery: the
+update's filter); batches created before the fix carry no status and are unaffected. Possible duplicate batch (Option
+C, 2026-12-29): with a new key, a non-deleted batch of the tenant with the same type, reference number
+(trimmed, case-insensitive), batch date and payment date (never one with this request's own key) gives
+409 `POSSIBLE_DUPLICATE` {kind: "batch", batchId, referenceNumber, type, batchStatus, createdAt,
+createdBy, createdByMe} before any side effect; the multipart field `confirmPossibleDuplicate=true`
+creates it. Recovery: the
 creating request again (same tab), or delete the pending batch and create it again. Matrix:
 `src/tests/batchCreateDuplicate.test.mjs` and `manualPaymentIdempotencyGate.test.mjs`.
