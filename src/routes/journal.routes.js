@@ -9,7 +9,6 @@ import {
   listJournalsRules,
   listStripePaymentsRules,
   claimApplicationCreditRules,
-  processDeductionBatchRules,
   applyMemberCreditRules,
   reverseReceiptRules,
   reverseWriteOffRules,
@@ -27,7 +26,6 @@ import {
   listJournals,
   listStripePayments,
   claimApplicationCredit,
-  processDeductionBatch,
   writeOff,
   changeCategory,
 } from "../controllers/journal.controller.js";
@@ -216,16 +214,9 @@ router.post(
   changeCategory
 );
 
-// Process batch - called by profile-service with body { paymentDate, batchPayments }; creates GL Receipts for each row
-router.post(
-  "/process-batch",
-  ...ensureAuthenticatedWithTenantContext,
-  defaultPolicyMiddleware.requirePermission("accounts.journals", "create"),
-  idempotency(),
-  processDeductionBatchRules,
-  validate,
-  processDeductionBatch
-);
+// POST /process-batch was removed (P0, owner 2026-12-29): it posted arbitrary batch payments to the GL
+// with no batch, status or claim, bypassing every batch control. Batch payments are posted only by the
+// batch job (POST /batch-details/process/:id -> batch.processing.cron.service.js).
 
 router.post(
   "/apply-member-credit",

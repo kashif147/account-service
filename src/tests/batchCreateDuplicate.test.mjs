@@ -1169,3 +1169,36 @@ test("resolve-exception works on an exception created by a real file import (its
   assert.deepEqual(await excRowsOf(r1.id), { payments: 2, exceptions: 0 });
   await BatchDetail.updateOne({ _id: r1.id, tenantId: TA }, { $set: { batchStatus: "processed" } });
 });
+// ---- P0 (owner 2026-12-29): POST /journal/process-batch posted arbitrary batch payments to the GL with
+// no batch, status or claim. It had no consumer and was removed: batch payments reach the ledger only
+// through the batch job. The caller here holds exactly the permission the route used to require.
+test("POST /journal/process-batch is gone: a caller with accounts.journals:create gets 404 and no ledger or balance record is created", { skip }, async () => {
+  const before = { gl: await GL.countDocuments({ tenantId: TA }), bal: await MaterializedBalance.countDocuments({ tenantId: TA }) };
+  const bodies = [
+    { paymentDate: "2026-03-09", batchPayments: [{ membershipNumber: MEMBER, valueForPeriodSelected: 1234 }] },
+    { paymentDate: "2026-03-09", batchPayments: [{ fileRow: { membershipNumber: MEMBER, valueForPeriodSelected: 1234, rowIndex: 1 } }] },
+  ];
+  for (const body of bodies) {
+    for (const extra of [{}, { "idempotency-key": `direct-${Math.random().toString(36).slice(2, 12)}` }]) {
+      const r = await fetch(`http://127.0.0.1:${port()}/api/journal/process-batch`, {
+        method: "POST",
+        headers: { authorization: CRM_A, "content-type": "application/json", ...extra },
+        body: JSON.stringify(body),
+      });
+      assert.equal(r.status, 404, await r.text());
+    }
+  }
+  assert.deepEqual(
+    { gl: await GL.countDocuments({ tenantId: TA }), bal: await MaterializedBalance.countDocuments({ tenantId: TA }) },
+    before
+  );
+});
+
+test("no direct batch posting remains: the handler and its separate posting function are not exported, and no route is registered", async () => {
+  assert.equal(journal.processDeductionBatch, undefined);
+  assert.equal(journal.runProcessDeductionBatchPayments, undefined);
+  const { default: journalRoutes } = await import("../routes/journal.routes.js");
+  const paths = journalRoutes.stack.filter((l) => l.route).map((l) => l.route.path);
+  assert.ok(paths.length > 5, "the journal router was inspected");
+  assert.ok(!paths.some((p) => /process-batch/i.test(String(p))), JSON.stringify(paths));
+});

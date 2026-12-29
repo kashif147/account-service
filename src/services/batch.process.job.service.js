@@ -260,7 +260,7 @@ export async function runBatchProcessing(
         }
         logger.error(
           { batchDetailId, err: errMsg },
-          "[BatchProcessJob] runProcessDeductionBatchPayments failed"
+          "[BatchProcessJob] runProcessBatchPayments failed"
         );
         await BatchDetail.updateOne(
           owned,
