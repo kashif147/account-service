@@ -61,6 +61,43 @@ const BatchDetailSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+    // Set when processing failed after posting began (P0 containment, 2026-12-29) and never cleared:
+    // some of the batch's payments may be in the ledger, and batch postings carry no per-payment key,
+    // so the batch is never processed again (re-queue refused, job claim excluded).
+    processingFailedAt: {
+      type: Date,
+      default: null,
+    },
+    // Interrupted-processing containment (P0, owner 2026-12-29). Each claim of a batch for processing
+    // carries its own id; every write of the worker is conditional on it, so a worker whose batch was
+    // classified as interrupted cannot post on or overwrite the classification.
+    processingClaimId: { type: String, default: null },
+    // last payment progress of the current claim (set at claim, bumped after every posted payment)
+    processingProgressAt: { type: Date, default: null },
+    // set (conditionally on the claim) just before the first payment is posted
+    postingStartedAt: { type: Date, default: null },
+    processingFailureReason: { type: String, default: null },
+    processingInterruptedAt: { type: Date, default: null },
+    // a failed batch whose ledger entries finance has to review (never cleared automatically)
+    requiresReconciliation: { type: Boolean, default: false },
+    // written ahead: one entry per payment, with the docNo it is posted under, recorded (conditionally on
+    // the claim) BEFORE it is posted. Whether it reached the ledger is looked up by docNo (the
+    // classification does so); these are the references finance reconciles with.
+    postingRefs: {
+      type: [
+        {
+          _id: false,
+          index: Number,
+          rowIndex: Number,
+          membershipNumber: String,
+          amount: Number,
+          docNo: String,
+          claimId: String,
+          recordedAt: Date,
+        },
+      ],
+      default: undefined,
+    },
     totalTransactions: {
       type: Number,
       default: 0,

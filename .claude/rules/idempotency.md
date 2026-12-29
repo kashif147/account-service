@@ -97,8 +97,35 @@ update's filter); batches created before the fix carry no status and are unaffec
 compare-and-set on the `batchStatus` the request read (P0, 2026-12-29): batch GL posting has no
 per-payment duplicate guard (random `docNo`), so of concurrent process requests only one queues, and a
 request overtaken by the job (claimed or processed since its read) gets 400 `BATCH_ALREADY_QUEUED`
-and queues nothing. Known gap (separate, not fixed): re-processing a batch whose processing `failed`
-part-way posts its already-posted payments again. Possible duplicate batch (Option
+and queues nothing. Containment (P0, owner 2026-12-29; NOT the permanent fix): a batch whose
+processing failed is never processed again. Batch postings carry no per-payment key and no batch id, and
+the progress count is written only after each chunk, so whether a payment posted cannot be established:
+`POST /batch-details/process/:id` answers 409 `BATCH_PROCESSING_FAILED` for status "failed" (any case)
+or the permanent `processingFailedAt` marker (set by the job when it fails after posting began, never
+cleared), the queue update's filter also requires no marker, and both job paths exclude a marked
+batch: the cron's claim (`queued` -> `processing_in_progress`) and its `alreadyClaimed` load, and the
+consumer path's claim. Nothing is reversed, deleted or corrected; finance reviews such a batch's ledger entries. Interrupted processing
+(P0 containment, 2026-12-29; `services/batch.recovery.service.js`): every claim carries its own
+`processingClaimId`, and every worker write (posting start, per-payment progress, chunk counts, the
+final `processed`, the `failed` writes) is conditional on it. Write-ahead: before each payment is posted,
+the worker records its reference (row, member, amount and the docNo it will be posted under) in
+`postingRefs` and bumps `processingProgressAt`, in one update conditional on the claim; if that update
+matches nothing (the batch was classified) it stops before posting. So every ledger entry of a batch has
+its docNo on the batch, even after a crash between the ledger write and anything after it. A batch
+`processing_in_progress` with no progress for longer than `BATCH_PROCESS_LEASE_MS` (default 5 min, read
+at call time; legacy rows judged by `processingStartedAt`) is classified at the top of every cron tick by
+a compare-and-set on the claim and progress it was read with: `failed` + marker + `requiresReconciliation`
++ `processingInterruptedAt` + a reason (posting started or not; payments recorded, and how many of those
+docNos are in the ledger), an error log with `alert: "BATCH_PROCESSING_INTERRUPTED"` and a
+`batch.process.completed.v1` (failed, interrupted). It is never resumed. A worker still alive stops at its
+next write; at most the payment it was already posting lands (recorded). The cron no longer waits behind a
+classified batch. A failed or marked batch also refuses `exclude-payments` and `resolve-exception` (409).
+Limits: the alert is a log line and an event (no monitoring system exists in this service); a crash right
+after a ledger write leaves that entry without its member-balance roll-up (written after it); a row whose
+entry was written but whose journal event failed is reported failed although its entry exists
+(pre-existing). These are for the permanent fix. The
+permanent fix (durable per-payment posting keys with database-level protection over the GL entry and the
+balance update) is still open. Possible duplicate batch (Option
 C, 2026-12-29): with a new key, a non-deleted batch of the tenant with the same type, reference number
 (trimmed, case-insensitive), batch date and payment date (never one with this request's own key) gives
 409 `POSSIBLE_DUPLICATE` {kind: "batch", batchId, referenceNumber, type, batchStatus, createdAt,
