@@ -52,5 +52,8 @@ if (KILL_AT === "during-posting" || KILL_AT === "after-ledger-write") {
 
 const { tick } = await import("../../services/batch.processing.cron.service.js");
 await tick();
-console.error("tick ended without being killed");
+// diagnostics for an unexpected end: the gate's state and the batches the tick could see
+const { ledgerIntegrityState } = await import("../../services/ledgerIntegrityGate.service.js");
+const seen = await BatchDetail.collection.find({}, { projection: { batchStatus: 1, referenceNumber: 1, processingFailedAt: 1 } }).toArray();
+console.error("tick ended without being killed", JSON.stringify({ gate: ledgerIntegrityState(), batches: seen.map((b) => [b.referenceNumber, b.batchStatus, Boolean(b.processingFailedAt)]) }));
 process.exit(4);

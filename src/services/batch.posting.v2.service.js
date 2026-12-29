@@ -8,8 +8,8 @@
 //      journal event (outbox), written by postBalancedJournal inside this transaction.
 // All or none commit. A payment that already has its posting state is never posted again. A GL entry under
 // the payment's docNo without its posting state is an integrity failure (never treated as a replay).
-// Only validation refusals become row failures ("rejected", recorded durably with the fence). Claim loss,
-// integrity failures and everything else (transactions unavailable, an unresolved commit, network) stop the
+// Only the row's own validation refusals become row failures ("rejected", recorded durably with the fence).
+// A ledger refusal stops the batch (BATCH_POSTING_REFUSED). Claim loss, integrity failures and everything else (transactions unavailable, an unresolved commit, network) stop the
 // batch: they are thrown, never counted as failed rows.
 import BatchDetail from "../models/batch.detail.model.js";
 import BatchPaymentPosting from "../models/batchPaymentPosting.model.js";
@@ -74,13 +74,18 @@ function validateRow(row) {
   return { membershipNumber: String(membershipNumber), amount: Number(amount) };
 }
 
-// A posting refused by the ledger's own validation (bad request), not by the database or the claim.
-const isValidationRefusal = (err) =>
-  !(err instanceof BatchClaimLostError) &&
-  !(err instanceof BatchIntegrityError) &&
-  Number.isInteger(err?.status) &&
-  err.status >= 400 &&
-  err.status < 500;
+/** The ledger refused the posting (e.g. an unknown account): batch-wide, so the batch stops (not retried). */
+export class BatchPostingRefusedError extends Error {
+  constructor(message, cause) {
+    super(message);
+    this.name = "BatchPostingRefusedError";
+    this.code = "BATCH_POSTING_REFUSED";
+    if (cause) this.cause = cause;
+  }
+}
+// Only the row's own checks (validateRow) make a row "rejected". A ledger 4xx (unknown account, unbalanced,
+// a guardrail) is usually batch-wide (configuration), so it stops the batch instead of rejecting every row.
+const isLedgerRefusal = (err) => Number.isInteger(err?.status) && err.status >= 400 && err.status < 500;
 
 /**
  * Post one batch payment under protocol 2.
@@ -169,7 +174,7 @@ export async function postBatchPaymentV2({ batch, claimId, payment, index, payme
     if (out.state === "posted" && !out.replayed) for (const f of afterCommit) f();
     return out;
   } catch (err) {
-    if (err instanceof BatchClaimLostError || err instanceof BatchIntegrityError || err instanceof BatchInterruptedError) throw err;
+    if (err instanceof BatchClaimLostError || err instanceof BatchIntegrityError || err instanceof BatchInterruptedError || err instanceof BatchPostingRefusedError) throw err;
     if (isUncertainCommit(err) || isDuplicateKeyError(err)) {
       // resolved by the posting key, never guessed: its state committed with the ledger entry or not at all
       const committed = await BatchPaymentPosting.findOne({ tenantId, postingKey }).read("primary").lean();
@@ -181,7 +186,7 @@ export async function postBatchPaymentV2({ batch, claimId, payment, index, payme
       if (orphan) throw new BatchIntegrityError(`ledger entry ${docNo} exists without its posting state`);
       throw new BatchInterruptedError(`payment ${paymentId}: commit outcome unresolved (not committed)`, err);
     }
-    if (isValidationRefusal(err)) return recordRejected(err.message || "refused by ledger validation");
+    if (isLedgerRefusal(err)) throw new BatchPostingRefusedError(`payment ${paymentId}: refused by the ledger: ${err.message || err.code}`, err);
     throw new BatchInterruptedError(`payment ${paymentId}: ${err?.code || err?.name || "error"}: ${err?.message || err}`, err);
   }
 }

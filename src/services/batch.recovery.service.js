@@ -1,4 +1,8 @@
 // Interrupted batch processing (P0 containment, owner 2026-12-29). NOT the permanent fix.
+// Protocol 2 (increment c1): batches are posted with a durable posting state per payment in the same
+// transaction as its ledger entry (batch.posting.v2.service.js), and no write-ahead postingRefs; the reason
+// then counts the committed postings. The write-ahead description below applies to old-protocol batches.
+// Interrupted batches stay frozen (guarded resume is increment c2).
 //
 // A batch is claimed for processing with its own claim id; the worker bumps processingProgressAt after
 // every posted payment (batch.process.job.service.js). A batch still processing_in_progress whose

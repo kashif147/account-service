@@ -109,39 +109,34 @@ test("the same payment posted twice (retry, duplicate delivery, concurrent calls
   await assertBalancesMatchLedger();
 });
 
-test("a revoked claim: the worker commits nothing more, also when the revoke lands between transaction start and commit", async () => {
+test("a claim revoked while a payment's transaction is open: that payment commits before the revoke lands, the next is fenced out", async () => {
   const b = await newBatch({ amounts: [1000, 1000] });
   const { claimId, batch } = await claim(b);
-  // revoke inside the payment's transaction window: after the fence write, before commit
+  // the revoke (a recovery's compare-and-set, outside any transaction) is issued while payment 1's
+  // transaction holds the batch document (its fence write): it waits for that transaction to finish
   const realCreate = BatchPaymentPosting.create.bind(BatchPaymentPosting);
-  let revoked = false;
+  let revoke = null;
   BatchPaymentPosting.create = async (...a) => {
-    if (!revoked) {
-      revoked = true;
-      // a concurrent classifier / revocation (outside the worker's transaction)
-      const r = await BatchDetail.collection.updateOne({ _id: b._id }, { $set: { processingClaimId: "revoked-by-recovery" } }).catch((e) => e);
-      assert.ok(r instanceof Error || r.matchedCount === 1 || r.modifiedCount >= 0);
-    }
+    if (!revoke) revoke = BatchDetail.collection.updateOne({ _id: b._id, processingClaimId: claimId }, { $set: { processingClaimId: "revoked-by-recovery" } });
     return realCreate(...a);
   };
-  let err;
+  const t0 = Date.now();
+  let first;
   try {
-    // the revoke conflicts with the open transaction's fence write: either the revoke waits and the
-    // payment commits BEFORE it (then the next payment is fenced out), or the transaction is retried and its
-    // fence finds the claim gone. In no case is anything committed after the revoke.
-    await v2.postBatchPaymentV2({ batch, claimId, payment: batch.batchPayments[0], index: 0, paymentDate: batch.paymentDate });
-    await v2.postBatchPaymentV2({ batch, claimId, payment: batch.batchPayments[1], index: 1, paymentDate: batch.paymentDate });
-  } catch (e) {
-    err = e;
+    first = await v2.postBatchPaymentV2({ batch, claimId, payment: batch.batchPayments[0], index: 0, paymentDate: batch.paymentDate });
   } finally {
     BatchPaymentPosting.create = realCreate;
   }
-  assert.ok(err instanceof BatchClaimLostError, String(err));
-  const now = await reload(b);
-  assert.equal(now.processingClaimId, "revoked-by-recovery");
-  const postings = await postingsOf(b);
-  assert.ok(postings.length <= 1, "at most the payment committed before the revoke");
-  assert.equal((await glOf(b)).length, postings.length, "no ledger entry without its posting state");
+  const r = await revoke;
+  assert.equal(r.modifiedCount, 1, "the revoke applied after the payment's commit");
+  assert.ok(Date.now() - t0 < 10000, "no wait on a server transaction timeout");
+  assert.deepEqual([first.state, first.replayed], ["posted", false]);
+  await assert.rejects(
+    v2.postBatchPaymentV2({ batch, claimId, payment: batch.batchPayments[1], index: 1, paymentDate: batch.paymentDate }),
+    (e) => e instanceof BatchClaimLostError,
+  );
+  assert.equal((await postingsOf(b)).length, 1, "exactly the payment committed before the revoke");
+  assert.equal((await glOf(b)).length, 1, "no ledger entry without its posting state");
   await assertBalancesMatchLedger();
 });
 
@@ -318,6 +313,54 @@ test("a batch whose posting began under the previous protocol is not continued: 
   assert.equal(after.requiresReconciliation, true);
   assert.match(after.processingFailureReason, /previous protocol/);
   assert.equal((await glOf(b)).length, 0);
+});
+
+test("old-protocol ledger entries carrying the batch's reference (no write-ahead records): not continued, frozen for finance", async () => {
+  const b = await newBatch({ amounts: [1000] });
+  await GL.collection.insertOne({
+    tenantId: TENANT, docNo: "batch-11111111-2222-3333-4444-555555555555", docType: "Receipt", date: new Date(),
+    memo: `Batch: ${b.description} | Ref: ${b.referenceNumber} | Member: X Row: 1`, entries: [],
+  });
+  const run = await runBatchProcessing(String(b._id), TENANT, {});
+  assert.equal(run.code, "BATCH_INTEGRITY_FAILURE");
+  const after = await reload(b);
+  assert.equal(after.batchStatus, "failed");
+  assert.equal(after.requiresReconciliation, true);
+  assert.match(after.processingFailureReason, /previous protocol carry this batch's reference/);
+  assert.equal((await glOf(b)).length, 0);
+  // a protocol-2 entry or another batch's reference does not count
+  const b2 = await newBatch({ amounts: [1000] });
+  assert.equal((await runBatchProcessing(String(b2._id), TENANT, {})).success, true);
+});
+
+test("the legacy 'processing' status is never claimed by the job", async () => {
+  const b = await newBatch({ amounts: [1000], status: "processing" });
+  const run = await runBatchProcessing(String(b._id), TENANT, {});
+  assert.equal(run.success, false);
+  assert.equal((await reload(b)).batchStatus, "processing");
+  assert.equal((await glOf(b)).length, 0);
+});
+
+test("a ledger refusal (unknown clearing account) stops the batch as refused; rows are NOT all rejected", async () => {
+  const { default: CoA } = await import("../models/coa.model.js");
+  const clearing = (await import("../controllers/journal.controller.js")).resolveBatchClearingCode(BATCH_TYPE);
+  const saved = await CoA.findOne({ tenantId: TENANT, code: clearing }).lean();
+  await CoA.deleteOne({ tenantId: TENANT, code: clearing });
+  let run;
+  const b = await newBatch({ amounts: [1000, 2000] });
+  try {
+    run = await runBatchProcessing(String(b._id), TENANT, {});
+  } finally {
+    await CoA.collection.insertOne(saved);
+  }
+  assert.equal(run.success, false);
+  assert.equal(run.code, "BATCH_POSTING_REFUSED");
+  const after = await reload(b);
+  assert.equal(after.batchStatus, "failed");
+  assert.equal(after.requiresReconciliation, true);
+  assert.match(after.processingFailureReason, /Unknown account/);
+  assert.equal((await postingsOf(b)).length, 0, "no row was recorded as rejected");
+  assert.equal(after.failedTransactions, 0);
 });
 
 test("the old random-docNo batch posting function is gone; credit lines are built inside the payment's transaction (source check)", async () => {

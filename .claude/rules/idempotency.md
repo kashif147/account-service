@@ -146,12 +146,17 @@ claim id + protocol, so a revoked or taken-over worker commits nothing), then it
 `{tenantId, batchDetailId, paymentId}`, created by the ledger gate), the GL entry under the deterministic
 docNo `batch-v2-{batchDetailId}-{paymentId}`, its roll-up and its event; the credit allocation is read inside
 it. A payment with a posting state is never posted again (replay); a GL entry under its docNo without one is
-an integrity failure. Only validation refusals are row failures (`rejected`, durable). Claim loss stops the
+an integrity failure. Only the row's own validation refusals are row failures (`rejected`, durable); a ledger refusal (e.g. an
+unknown account: batch-wide) stops the batch as `BATCH_POSTING_REFUSED`. Claim loss stops the
 run; integrity failures, transactions unavailable, an unresolved commit or any other error stop the batch
 (failed + marker + reconciliation; c2 adds guarded resume), never counted as failed rows. An uncertain commit
 is resolved by the posting key. Counts come from the posting state; `processed` only when posted + rejected =
 payments and the batch reconciles with the ledger (`checkBatchPostingIntegrity`, also run before posting).
-Payment ids must be present and distinct, else failed before posting (no reconciliation). No `postingRefs`
+Payment ids must be present and distinct, else failed before posting (no reconciliation). A batch with
+old-protocol ledger entries carrying its reference (random `batch-` docNo; the GL stores no batch id) is not
+continued; the legacy `processing` status is never claimed. `BATCH_PROCESS_LEASE_MS` must stay above the
+server's transaction lifetime limit (60 s): a dead worker's open transaction holds the batch document until
+the server aborts it. No `postingRefs`
 for protocol 2. The old random-docNo `runProcessBatchPayments` is removed. Matrix:
 `src/tests/batchPostingProtocol2.test.mjs`, crash points in `batchCreateDuplicate.test.mjs`. Still open:
 c2 (own statuses legacy workers never claim, 3 guarded recovery attempts), reconciliation view,

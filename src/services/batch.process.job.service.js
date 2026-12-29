@@ -1,9 +1,11 @@
 import BatchDetail from "../models/batch.detail.model.js";
+import GLTransaction from "../models/glTransaction.model.js";
 import { randomUUID } from "node:crypto";
 import { BatchClaimLostError } from "../controllers/journal.controller.js";
 import {
   BATCH_POSTING_PROTOCOL,
   BatchIntegrityError,
+  BatchPostingRefusedError,
   checkBatchPostingIntegrity,
   checkPaymentIds,
   postBatchPaymentV2,
@@ -60,6 +62,19 @@ export async function publishBatchProgressEvent({
 /**
  * Background job: process batch detail chunks via in-process journal posting.
  */
+const escapeRegex = (v) => String(v).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** Old-protocol (random docNo) ledger entries whose memo names this batch's reference. */
+async function legacyBatchLedgerEntries(tenantId, batch) {
+  const ref = String(batch?.referenceNumber || "").trim();
+  if (!ref) return 0;
+  return GLTransaction.countDocuments({
+    tenantId,
+    docNo: { $regex: "^batch-(?!v2-)" },
+    memo: { $regex: `Ref: ${escapeRegex(ref)}( \\||$)` },
+  });
+}
+
 export async function runBatchProcessing(
   batchDetailId,
   tenantId = null,
@@ -94,7 +109,8 @@ export async function runBatchProcessing(
         {
           _id: batchDetailId,
           isDeleted: false,
-          batchStatus: { $in: ["processing", "queued"] },
+          // only queued: a batch in the legacy "processing" status (no current code sets it) stays frozen
+          batchStatus: "queued",
           // never a batch whose earlier processing failed after posting began (P0 containment)
           processingFailedAt: null,
         },
@@ -237,7 +253,7 @@ export async function runBatchProcessing(
   const stop = async (kind, reason, { interrupted = false } = {}) => {
     const c = await counts().catch(() => ({ processed: null, failed: null }));
     const now = new Date();
-    const alert = kind === "integrity" ? "BATCH_INTEGRITY_FAILURE" : kind === "ids" ? "BATCH_PAYMENT_IDS_INVALID" : "BATCH_PROCESSING_INTERRUPTED";
+    const alert = kind === "integrity" ? "BATCH_INTEGRITY_FAILURE" : kind === "ids" ? "BATCH_PAYMENT_IDS_INVALID" : kind === "refused" ? "BATCH_POSTING_REFUSED" : "BATCH_PROCESSING_INTERRUPTED";
     const r = await BatchDetail.updateOne(owned, {
       $set: {
         batchStatus: "failed",
@@ -269,6 +285,11 @@ export async function runBatchProcessing(
   // Protocol 2 (permanent posting protection): a batch whose processing never began under the old
   // protocol is processed under protocol 2; an old-protocol batch that already began posting stays frozen.
   if (batch.postingProtocol !== BATCH_POSTING_PROTOCOL) {
+    // old-protocol ledger entries for this batch (random batch- docNo; the batch is named only in the memo
+    // by its reference): posting began before, whatever the batch fields say. Fail safe: a reference
+    // shared with another batch also stops it (finance reviews it).
+    const legacy = await legacyBatchLedgerEntries(ledgerTenantId, batch);
+    if (legacy > 0) return stop("integrity", `${legacy} ledger entr(y/ies) of the previous protocol carry this batch's reference; not continued (legacy batches stay frozen)`);
     const up = await BatchDetail.updateOne(
       { ...owned, postingStartedAt: null, "postingRefs.0": { $exists: false } },
       { $set: { postingProtocol: BATCH_POSTING_PROTOCOL } }
@@ -366,6 +387,7 @@ export async function runBatchProcessing(
       return { success: false, interrupted: true, message: err.message, ...c };
     }
     if (err instanceof BatchIntegrityError) return stop("integrity", err.message);
+    if (err instanceof BatchPostingRefusedError) return stop("refused", err.message);
     return stop("interrupted", err?.message || String(err), { interrupted: true });
   }
 }

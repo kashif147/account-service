@@ -595,8 +595,8 @@ export async function postBalancedJournal({
  */
 export function notifyJournalPosted(txn, { memberId = null, tenantId = null } = {}) {
   if (!txn) return;
-  const resolvedTenantId = tenantId || txn.tenantId || null;
-  memberId = memberId || txn.entries?.find((e) => e.memberId)?.memberId || null;
+  // exactly the values postBalancedJournal resolved (no fallbacks): nothing is sent when either is empty
+  const resolvedTenantId = tenantId;
   const financeDocTypes = new Set(["Receipt", "Claim", "Refund", "WriteOff"]);
   if (resolvedTenantId && memberId && financeDocTypes.has(txn.docType)) {
     notifyMemberFinanceUpdated({
