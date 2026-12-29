@@ -766,6 +766,10 @@ export async function resolveBatchException(req, res) {
     if (isFailedProcessing(batch)) {
       return res.status(409).json(failedProcessingRefusal(batch));
     }
+    // only a pending batch's rows can change (P0, owner 2026-12-29); also enforced in the update below
+    if (!isPendingBatchStatus(batch.batchStatus)) {
+      return res.status(409).json(exceptionBatchNotPending(batch));
+    }
 
     const exceptions = batch.batchExceptions || [];
     const refKey = (ex) =>
@@ -792,7 +796,7 @@ export async function resolveBatchException(req, res) {
       });
     }
 
-    batch.batchPayments = batch.batchPayments || [];
+    const entries = [];
     for (const exceptionRow of matchingExceptions) {
       const fr = exceptionRow.fileRow || {};
       const fileRow = {
@@ -805,15 +809,62 @@ export async function resolveBatchException(req, res) {
           fr.valueForPeriodSelected ?? exceptionRow.valueForPeriodSelected,
         rowIndex: fr.rowIndex ?? exceptionRow.rowIndex,
       };
-      const paymentEntry =
-        batchPaymentProcess.buildBatchPaymentEntryFromProfile(profile, fileRow);
-      batch.batchPayments.push(paymentEntry);
+      entries.push(batchPaymentProcess.buildBatchPaymentEntryFromProfile(profile, fileRow));
     }
 
-    batch.batchExceptions = exceptions.filter(
-      (ex) => refKey(ex) !== exceptionRefTrimmed
+    // One conditional update (P0, owner 2026-12-29): the rows move only if the batch is STILL pending,
+    // not marked failed, not being imported, and still holds exactly these exceptions (so two
+    // concurrent resolves of one exception move it once). Never a read-modify-save of the batch.
+    const exceptionIds = matchingExceptions.map((ex) => ex._id).filter(Boolean);
+    if (exceptionIds.length !== matchingExceptions.length) {
+      return res.status(409).json({
+        success: false,
+        code: "BATCH_EXCEPTION_CHANGED",
+        message: "This exception row cannot be identified. Nothing was changed; refresh the batch and try again.",
+      });
+    }
+    const moved = await BatchDetail.updateOne(
+      {
+        _id: batch._id,
+        tenantId,
+        isDeleted: false,
+        processingFailedAt: null,
+        "batchExceptions._id": { $all: exceptionIds },
+        $and: [
+          PENDING_BATCH,
+          {
+            $or: [
+              { fileImportStatus: { $ne: "importing" } },
+              { fileImportStartedAt: { $lt: new Date(Date.now() - BATCH_IMPORT_STALE_MS) } },
+            ],
+          },
+        ],
+      },
+      {
+        $push: { batchPayments: { $each: entries } },
+        $pull: { batchExceptions: { _id: { $in: exceptionIds } } },
+      },
     );
-    await batch.save();
+    if (moved.modifiedCount !== 1) {
+      const now = await BatchDetail.findOne({ _id: batch._id, tenantId, isDeleted: false }).lean();
+      if (!now) {
+        return res.status(404).json({ success: false, message: "Batch not found. Please check the batch ID." });
+      }
+      if (isFailedProcessing(now)) return res.status(409).json(failedProcessingRefusal(now));
+      if (!isPendingBatchStatus(now.batchStatus)) return res.status(409).json(exceptionBatchNotPending(now));
+      if (now.fileImportStatus === "importing") {
+        return res.status(503).json({
+          success: false,
+          code: "BATCH_IMPORT_IN_PROGRESS",
+          message: "This batch's file is being imported. Nothing was changed; try again shortly.",
+        });
+      }
+      return res.status(409).json({
+        success: false,
+        code: "BATCH_EXCEPTION_CHANGED",
+        message: "This exception was changed by another request (it may already be resolved). Nothing was changed; refresh the batch.",
+      });
+    }
 
     const updated = await loadBatchDetailEnriched(batch._id, req, tenantId);
 
@@ -1388,6 +1439,20 @@ export async function addPaymentToBatch(req, res) {
 }
 
 /** A batch whose processing failed (status "failed" in any case, or the permanent marker). */
+/** The same rule as PENDING_BATCH, for a batch already read: case-insensitive "pending", or no status. */
+export function isPendingBatchStatus(status) {
+  return status == null || /^\s*pending\s*$/i.test(String(status));
+}
+
+function exceptionBatchNotPending(batch) {
+  return {
+    success: false,
+    code: "BATCH_NOT_PENDING",
+    batchStatus: batch.batchStatus,
+    message: "This batch is no longer pending (it has been queued or processed), so its exceptions cannot be resolved. Nothing was changed.",
+  };
+}
+
 export function isFailedProcessing(batch) {
   return (
     batch?.processingFailedAt != null ||

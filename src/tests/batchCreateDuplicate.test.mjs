@@ -1074,6 +1074,101 @@ test("a failed batch's payments cannot be changed: exclude-payments and resolve-
   }
 });
 
+// ---- P0 (owner 2026-12-29): resolve-exception moved exception rows into a batch's payments whatever its
+// status (read, modify, save()). Now one conditional update: pending only (PENDING_BATCH), never a
+// failed/marked or importing batch, and only while the batch still holds those exceptions.
+const EXC_REF = "X-EXC-1";
+async function batchWithException(ref, keyName, set = {}) {
+  const id = await batchOf(ref, keyName, 0);
+  await BatchDetail.updateOne(
+    { _id: id, tenantId: TA },
+    { $set: { batchExceptions: [{ fileRow: { membershipNumber: EXC_REF, valueForPeriodSelected: 777, rowIndex: 9 } }], ...set } }
+  );
+  return id;
+}
+const resolveException = (id) =>
+  fetch(`http://127.0.0.1:${port()}/api/batch-details/resolve-exception/${id}`, {
+    method: "POST",
+    headers: { authorization: CRM_A, "content-type": "application/json" },
+    body: JSON.stringify({ membershipNumber: MEMBER, exceptionMembershipNumber: EXC_REF }),
+  }).then(async (x) => ({ status: x.status, json: await x.json().catch(() => null) }));
+const excRowsOf = async (id) => {
+  const b = await BatchDetail.findOne({ _id: id, tenantId: TA }).lean();
+  return { payments: (b.batchPayments || []).length, exceptions: (b.batchExceptions || []).length };
+};
+
+test("resolve-exception refuses a queued, processing or processed batch and changes nothing", { skip }, async () => {
+  for (const [n, status] of ["queued", "processing", "processing_in_progress", "processed", "Processed"].entries()) {
+    const id = await batchWithException(`BR-EXC-S${n}`, `exc-s${n}`, { batchStatus: status });
+    const before = await excRowsOf(id);
+    const r = await resolveException(id);
+    assert.deepEqual([r.status, r.json?.code], [409, "BATCH_NOT_PENDING"], `${status}: ${JSON.stringify(r.json)}`);
+    assert.deepEqual(await excRowsOf(id), before, status);
+    await BatchDetail.updateOne({ _id: id, tenantId: TA }, { $set: { batchStatus: "processed" } });
+  }
+});
+
+test("resolve-exception on a pending batch moves the row once, also under concurrent requests", { skip }, async () => {
+  const id = await batchWithException("BR-EXC-PENDING", "exc-pending");
+  const before = await excRowsOf(id);
+  const rs = await Promise.all([1, 2, 3].map(() => resolveException(id)));
+  assert.equal(rs.filter((r) => r.status === 200).length, 1, JSON.stringify(rs.map((r) => [r.status, r.json?.code])));
+  for (const r of rs.filter((x) => x.status !== 200)) assert.ok([404, 409].includes(r.status), JSON.stringify(r.json));
+  assert.deepEqual(await excRowsOf(id), { payments: before.payments + 1, exceptions: 0 });
+});
+
+test("resolve-exception refuses while the batch's file is being imported", { skip }, async () => {
+  const id = await batchWithException("BR-EXC-IMPORTING", "exc-importing", { fileImportStatus: "importing", fileImportStartedAt: new Date() });
+  const before = await excRowsOf(id);
+  const r = await resolveException(id);
+  assert.deepEqual([r.status, r.json?.code], [503, "BATCH_IMPORT_IN_PROGRESS"], JSON.stringify(r.json));
+  assert.deepEqual(await excRowsOf(id), before);
+  await BatchDetail.updateOne({ _id: id, tenantId: TA }, { $set: { fileImportStatus: "completed", batchStatus: "processed" } });
+});
+
+test("resolve-exception: a batch queued between the read and the update is not changed (the status is enforced in the update)", { skip }, async () => {
+  const id = await batchWithException("BR-EXC-RACE", "exc-race");
+  const before = await excRowsOf(id);
+  // queue the batch right after the handler has read it (at its profile lookup)
+  const realFindOne = BatchDetail.findOne;
+  let raced = false;
+  BatchDetail.findOne = function (...a) {
+    const q = realFindOne.apply(this, a);
+    if (!raced && String(a[0]?._id) === String(id) && a[0]?.isDeleted === false && !q._mongooseOptions?.lean) {
+      raced = true;
+      return q.then(async (doc) => {
+        await BatchDetail.updateOne({ _id: id, tenantId: TA }, { $set: { batchStatus: "queued" } });
+        return doc;
+      });
+    }
+    return q;
+  };
+  let r;
+  try {
+    r = await resolveException(id);
+  } finally {
+    BatchDetail.findOne = realFindOne;
+  }
+  assert.ok(raced, "the race was staged");
+  assert.deepEqual([r.status, r.json?.code], [409, "BATCH_NOT_PENDING"], JSON.stringify(r.json));
+  assert.deepEqual(await excRowsOf(id), before);
+  await BatchDetail.updateOne({ _id: id, tenantId: TA }, { $set: { batchStatus: "processed" } });
+});
+
+test("resolve-exception works on an exception created by a real file import (its row carries an _id)", { skip }, async () => {
+  const ref = "BR-EXC-REAL-IMPORT";
+  const r1 = await create(fields({ referenceNumber: ref, idempotencyKey: key("exc-real") }), {
+    file: xlsxFile([[MEMBER, "Example", "Alex", "Alex Example", 15.15], [EXC_REF, "Unknown", "Pat", "Pat Unknown", 7.77]]),
+  });
+  assert.ok(r1.id, r1.text);
+  const b = await BatchDetail.findOne({ _id: r1.id, tenantId: TA }).lean();
+  assert.equal(b.batchExceptions.length, 1, JSON.stringify(b.batchExceptions));
+  assert.ok(b.batchExceptions[0]._id, "an imported exception row has an _id");
+  const r = await resolveException(r1.id);
+  assert.equal(r.status, 200, JSON.stringify(r.json));
+  assert.deepEqual(await excRowsOf(r1.id), { payments: 2, exceptions: 0 });
+  await BatchDetail.updateOne({ _id: r1.id, tenantId: TA }, { $set: { batchStatus: "processed" } });
+});
 // ---- P0 (owner 2026-12-29): POST /journal/process-batch posted arbitrary batch payments to the GL with
 // no batch, status or claim. It had no consumer and was removed: batch payments reach the ledger only
 // through the batch job. The caller here holds exactly the permission the route used to require.
