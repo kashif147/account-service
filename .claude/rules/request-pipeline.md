@@ -35,8 +35,9 @@ usual `/api` mount.
   /admin              → admin.routes.js
   /journal            → journal.routes.js       (invoices, receipts, credit notes, write-offs, category
                                                    changes, member credit apply/reverse, payment
-                                                   reassignment, deduction batches, event manual-payment
-                                                   posting)
+                                                   reassignment, event manual-payment posting; the
+                                                   direct POST /process-batch was removed 2026-12-29:
+                                                   batch payments post only via the batch job)
   /reports            → reports.routes.js
   /payments           → payment.routes.js        (Stripe intents, checkout, reconcile, refunds,
                                                    record-external, GET /attempts grid read)
