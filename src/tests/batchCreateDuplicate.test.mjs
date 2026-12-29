@@ -114,6 +114,9 @@ async function assertLedgerMatchesBalances() {
 const { ensureTenantChartOfAccounts } = await import("../services/coaProvisioning.service.js");
 const { BATCH_IMPORT_STALE_MS } = await import("../controllers/batch.detail.controller.js");
 const { default: app } = await import("../app.js");
+// app.js starts the real batch cron (30 s interval) at import; the preload stops it only at teardown. Stop
+// it now: these tests drive processing themselves, and a background tick would claim their batches.
+(await import("../services/batch.processing.cron.service.js")).stopBatchProcessingCron();
 const appServer = app.listen(0, "127.0.0.1");
 await new Promise((r) => appServer.once("listening", r));
 
