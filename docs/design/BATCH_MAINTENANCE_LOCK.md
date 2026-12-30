@@ -62,12 +62,32 @@ Not allowed: locked -> draining, a release by another lock id, any step without 
   know the lock (the rollback image, a script). Writes by the current code during the windows match nothing, and
   its creations are refused (tested).
 - **A request already past the route check before the lock** answers 503 `BATCH_MAINTENANCE` from every handler
-  and changes nothing. Tested on each handler directly: create, queue, add-profile, exclude, resolve,
-  reset-validation and delete.
+  and changes no batch. Tested on each handler directly: create, queue, add-profile, exclude, resolve,
+  reset-validation and delete. Two residues outside `batchdetails` are possible: add-profile's idempotency claim (a
+  retry after the release continues it) and, for create with a file, the uploaded blob (left unused and logged, as
+  for a concurrent duplicate).
 - **The acknowledgement cannot miss a request.** A write request is counted before it reads the guard, so a request
   whose read returned "open" just before `begin` is reported as running (tested with a paused guard read).
-- **No transactions:** without transaction support (a standalone mongod) a guarded entry is refused with 503
-  `BATCH_TRANSACTIONS_UNAVAILABLE`, and nothing is written.
+- **No transactions:** without transaction support (a standalone mongod) creation and queueing are refused with 503
+  `BATCH_TRANSACTIONS_UNAVAILABLE`, and nothing is written (tested). Claims are refused earlier by the ledger
+  integrity gate (`LEDGER_TRANSACTIONS_UNAVAILABLE`).
+
+## Operator procedure for a rollback (with the freeze)
+
+1. `node scripts/batch-maintenance.js begin --apply --expect-db=<db> --lock-id=<id> --by=<who> --reason=<why>`
+2. Stop the service (or wait until every instance acknowledges `running: false`), then
+   `node scripts/batch-maintenance.js lock --apply --expect-db=<db> --lock-id=<id> --by=<who>`
+   (with `--service-down-confirmed` when the service is down and cannot acknowledge).
+3. `node scripts/batch-rollback-freeze.js` (dry run, counts to the owner), then with approval
+   `node scripts/batch-rollback-freeze.js --apply --expect-db=<db> --lock-id=<id> --from-image=<id> --to-image=<id>`.
+4. Run the earlier image. **It does not know the lock:** queued batches remain claimable by it until proposal A is
+   decided.
+5. Roll forward: start the current image, then
+   `node scripts/batch-maintenance.js release --apply --expect-db=<db> --lock-id=<id> --by=<who>`. Until the release
+   the current code answers 503 on every batch write.
+
+`docs/design/BATCH_POSTING_ROLLBACK_PLAN.md` (on develop, not yet on this branch's base) still describes steps 3.1-3.2
+without the lock. It is updated to this procedure when this branch is brought up to date with develop.
 
 ## 4. Uncertain commit outcomes
 

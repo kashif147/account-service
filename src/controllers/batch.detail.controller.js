@@ -1847,6 +1847,9 @@ export async function processBatchDetail(req, res) {
     });
   } catch (error) {
     logger.error({ err: error.message }, "[BatchDetail] processBatchDetail");
+    if (error?.code === "BATCH_TRANSACTIONS_UNAVAILABLE") {
+      return res.status(503).json({ success: false, code: error.code, message: error.message });
+    }
     return res.status(500).json({
       success: false,
       message: "Failed to start batch processing",

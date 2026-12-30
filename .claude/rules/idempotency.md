@@ -176,7 +176,7 @@ every BatchDetail write carries `maintenanceLockId: null` in its filter (schema 
 `insertMany` refused; a new batch only inside the guard: tests seed through `helpers/seedBatchDetail.mjs`). Write
 routes answer 503 `BATCH_MAINTENANCE` (wrapper `batchWriteRoute`, also counts in-flight writes for the
 acknowledgement, from before its guard read); a handler reached past that check on a stamped batch answers the
-same and changes nothing. Without transaction support a guarded entry is 503 `BATCH_TRANSACTIONS_UNAVAILABLE`. Uncertain commits: creation reconciled by idempotency key, queueing by `queueRequestId`, claims by
+same and changes no batch. Without transaction support creation and queueing are 503 `BATCH_TRANSACTIONS_UNAVAILABLE`. Uncertain commits: creation reconciled by idempotency key, queueing by `queueRequestId`, claims by
 claim id (503 / code `BATCH_OUTCOME_UNCERTAIN` when not found). Queued batches are never moved back to pending.
 Matrix: `src/tests/batchMaintenanceLock.test.mjs` (incl. real SIGTERM to the real entry point). The rollback image
 does not know the lock (design doc, proposals A-D).
