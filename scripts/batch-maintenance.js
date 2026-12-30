@@ -1,0 +1,74 @@
+#!/usr/bin/env node
+/**
+ * Batch maintenance procedure (owner 2026-12-30; src/services/batch.maintenance.service.js,
+ * docs/design/BATCH_MAINTENANCE_LOCK.md). One step per run, in this order:
+ *
+ *   status                              read only (default): guard state, acknowledgements, database activity
+ *   begin   --lock-id=<id> --reason=..  open -> draining: nothing is created, queued or claimed from now on;
+ *                                       a running batch stops at its next payment boundary
+ *   lock    --lock-id=<id>              draining -> locked: needs an acknowledgement (running: false) from every
+ *                                       instance that acknowledged, at least one, or --service-down-confirmed
+ *                                       (the procedure verified the service is stopped); and no activity in the
+ *                                       database (progress inside the lease, imports in progress); then stamps
+ *                                       every batch
+ *   release --lock-id=<id> --reason=..  unstamps every batch, then -> open (a separate, approved step)
+ *
+ * Every step other than status needs --apply and --expect-db=<database name> (assertMigrationTarget). A step whose
+ * outcome was lost is run again: each is idempotent for its own lock id. Prints counts and states only (no member
+ * data). Connects with a plain connection (autoIndex off, never connectDB): it creates no index; the guard
+ * document is created by "begin" (or by the service's first guarded entry), in the batchMaintenanceGuards
+ * collection. Exit: 0 done, 2 error, 3 refused (nothing changed).
+ */
+import dotenvFlow from "dotenv-flow";
+import mongoose from "mongoose";
+import { assertMigrationTarget } from "./lib/migrationTargetGuard.js";
+import {
+  beginDrain,
+  databaseActivity,
+  lockAfterDrain,
+  readMaintenanceState,
+  releaseLock,
+} from "../src/services/batch.maintenance.service.js";
+
+dotenvFlow.config({ silent: true });
+
+const argv = process.argv.slice(2);
+const arg = (k) => {
+  const hit = argv.find((a) => a.startsWith(`--${k}=`));
+  return hit ? hit.slice(k.length + 3).trim() : "";
+};
+const apply = argv.includes("--apply");
+const step = argv.find((a) => !a.startsWith("--")) || "status";
+
+async function main() {
+  if (!["status", "begin", "lock", "release"].includes(step)) throw new Error(`unknown step ${step}`);
+  if (step !== "status" && !apply) throw new Error(`${step} changes state: it needs --apply (and --expect-db)`);
+  const lockId = arg("lock-id");
+  if (step !== "status" && !/^[A-Za-z0-9._:-]{8,64}$/.test(lockId)) throw new Error("--lock-id=<8-64 of [A-Za-z0-9._:-]> required");
+  const uri = process.env.MONGODB_URI || process.env.MONGO_URI;
+  if (!uri) throw new Error("MONGODB_URI / MONGO_URI is not set");
+  await mongoose.connect(uri, { autoIndex: false, autoCreate: false, serverSelectionTimeoutMS: 10000 });
+  try {
+    const db = assertMigrationTarget(mongoose.connection.name, argv, { apply });
+    const by = arg("by") || "batch-maintenance-script";
+    let result;
+    if (step === "begin") result = await beginDrain({ lockId, by, reason: arg("reason") || null });
+    else if (step === "lock") result = await lockAfterDrain({ lockId, by, serviceDownConfirmed: argv.includes("--service-down-confirmed") });
+    else if (step === "release") result = await releaseLock({ lockId, by, reason: arg("reason") || null });
+    const m = await readMaintenanceState();
+    const acks = Object.values(m.acks || {}).map((a) => ({ at: a.at, lockId: a.lockId, running: a.running }));
+    const out = { database: db, step, result: result || null, state: m.state, lockId: m.lockId, acks, activity: await databaseActivity() };
+    console.log(JSON.stringify(out, null, 2));
+    if (result && result.ok !== true) {
+      console.error(`[batch-maintenance] REFUSED: ${result.reason}; nothing changed`);
+      process.exitCode = 3;
+    }
+  } finally {
+    await mongoose.disconnect();
+  }
+}
+
+main().catch((err) => {
+  console.error(`[batch-maintenance] ERROR: ${err.message}`);
+  process.exitCode = 2;
+});

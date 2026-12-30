@@ -159,10 +159,27 @@ reconciled (`checkBatchPostingIntegrity`): an inconsistency freezes it at once, 
 nothing. A due retry is claimed first by the cron (one compare-and-set, `recoveryState: "resuming"`), runs the
 same job (posted payments replay by their key) and clears the recovery state when processed. A fourth
 interruption freezes it (`BATCH_RECOVERY_EXHAUSTED`, completion event status failed: finance notified). A batch
-waiting for its retry does not hold the queue. Legacy (protocol 1) and failed batches are never resumed.
-SIGTERM / SIGINT drain the running batch (`drainBatchProcessing`: it stops at the next payment boundary and
-gets a retry). Matrix: `src/tests/batchGuardedRecovery.test.mjs`, crash points in `batchCreateDuplicate.test.mjs`
-(each crash point now resumes and completes with every payment once). Rollback: docs/design/BATCH_POSTING_ROLLBACK_PLAN.md; before running an earlier image, `scripts/batch-rollback-freeze.js` (dry run by default; `--apply --expect-db --from-image --to-image`, service stopped, refuses while an old-protocol batch is in progress) freezes validation-failed batches (marker) and protocol-2 batches in progress (failed + marker + reconciliation) and writes a counts-only receipt. Races: it refuses (nothing changed) while a batch has progress inside the lease (not waiting for a retry) or while any write reaches `batchdetails` / `batchPaymentPostings` during a quiet window (`--quiet-ms`, default 90 s, at least two cron intervals); after the freeze a second window: any write makes the run incomplete (exit 4, no receipt). It connects without `connectDB`, so it creates no index or collection. `scripts/test/rollback-image-isolated.sh` (prepared; needs owner approval to run) runs the same matrix inside the exact deployed image on an internal docker network with a throwaway replica set. A recovery state without the protocol marker is never retried and is frozen by the lease recovery like a legacy batch. Matrix: `src/tests/batchRollbackCompat.test.mjs` runs the rollback image's own code (1dcceb0, tree checked) in a child process against those states. An uncertain commit
+waiting for its retry does not hold the queue. Legacy (protocol 1) and failed batches are never resumed. Matrix: `src/tests/batchGuardedRecovery.test.mjs`, crash points in `batchCreateDuplicate.test.mjs`
+(each crash point now resumes and completes with every payment once).
+SIGTERM / SIGINT run ONE shutdown coordinator (`services/shutdown.coordinator.js`, registered only in
+`bin/account-service.js`): stop accepting, stop schedulers (the running batch stops at its next payment boundary and
+gets a retry; the consumer path claims nothing, `BATCH_SHUTDOWN_DEFERRED`), drain (batch runs, batch write requests,
+DD prepare tick, HTTP requests; `SHUTDOWN_DRAIN_TIMEOUT_MS`, default 5 s: with the image's `npm start` as PID 1
+about 4 s of Docker's 10 s grace period are spent after node exits), relay, broker, database, exit 0 / 1 (timeout).
+Batch maintenance lock (2026-12-30, `services/batch.maintenance.service.js`, `scripts/batch-maintenance.js`,
+docs/design/BATCH_MAINTENANCE_LOCK.md): a guard document (`batchMaintenanceGuards`, absent = open, unreadable = not
+open) with `begin` (open -> draining), `lock` (needs every acknowledging instance `running: false` or
+`--service-down-confirmed`, AND no progress inside the lease / import in progress in the database; stamps every
+batch `maintenanceLockId`) and `release` (unstamp, then open). Creation, queueing and every claim are guarded
+entries (one transaction whose first write is a conditional upsert of the guard), so none commits after `begin`;
+every BatchDetail write carries `maintenanceLockId: null` in its filter (schema middleware; `bulkWrite` /
+`insertMany` refused; a new batch only inside the guard: tests seed through `helpers/seedBatchDetail.mjs`). Write
+routes answer 503 `BATCH_MAINTENANCE` (wrapper `batchWriteRoute`, also counts in-flight writes for the
+acknowledgement). Uncertain commits: creation reconciled by idempotency key, queueing by `queueRequestId`, claims by
+claim id (503 / code `BATCH_OUTCOME_UNCERTAIN` when not found). Queued batches are never moved back to pending.
+Matrix: `src/tests/batchMaintenanceLock.test.mjs` (incl. real SIGTERM to the real entry point). The rollback image
+does not know the lock (design doc, proposals A-D).
+Rollback: docs/design/BATCH_POSTING_ROLLBACK_PLAN.md; before running an earlier image, `scripts/batch-rollback-freeze.js` (dry run by default; `--apply --expect-db --from-image --to-image`, service stopped, refuses while an old-protocol batch is in progress) freezes validation-failed batches (marker) and protocol-2 batches in progress (failed + marker + reconciliation) and writes a counts-only receipt. Races: it refuses (nothing changed) while a batch has progress inside the lease (not waiting for a retry) or while any write reaches `batchdetails` / `batchPaymentPostings` during a quiet window (`--quiet-ms`, default 90 s, at least two cron intervals); after the freeze a second window: any write makes the run incomplete (exit 4, no receipt). It connects without `connectDB`, so it creates no index or collection. `scripts/test/rollback-image-isolated.sh` (prepared; needs owner approval to run) runs the same matrix inside the exact deployed image on an internal docker network with a throwaway replica set. A recovery state without the protocol marker is never retried and is frozen by the lease recovery like a legacy batch. Matrix: `src/tests/batchRollbackCompat.test.mjs` runs the rollback image's own code (1dcceb0, tree checked) in a child process against those states. An uncertain commit
 is resolved by the posting key. Counts come from the posting state; `processed` only when posted + rejected =
 payments and the batch reconciles with the ledger (`checkBatchPostingIntegrity`, also run before posting).
 Payment ids must be present and distinct. Validation-failed (owner 2026-12-29,

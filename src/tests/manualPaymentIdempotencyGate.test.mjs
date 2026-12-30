@@ -9,6 +9,7 @@
 //
 // Skips (does not fail) when no mongod is on PATH.
 import test, { after } from "node:test";
+import { seedBatchDetail } from "./helpers/seedBatchDetail.mjs";
 import assert from "node:assert";
 import fs from "node:fs";
 import os from "node:os";
@@ -119,7 +120,7 @@ async function post(batchId, body, auth = CRM_A) {
 let seq = 0;
 async function newBatch(tenantId = TA) {
   const ref = `BR-D${++seq}`;
-  const b = await BatchDetail.create({
+  const b = await seedBatchDetail(BatchDetail, {
     tenantId, type: "deduction", batchDate: new Date("2026-03-01"), paymentDate: new Date("2026-03-01"),
     referenceNumber: ref, description: `Example ${ref}`, createdBy: "staff-1", batchPayments: [],
   });

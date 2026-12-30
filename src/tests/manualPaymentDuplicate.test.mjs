@@ -16,6 +16,7 @@
 // same key + different details -> 409 IDEMPOTENCY_KEY_REUSED; a new key -> a new payment, even with
 // identical details.
 import test, { after } from "node:test";
+import { seedBatchDetail } from "./helpers/seedBatchDetail.mjs";
 import assert from "node:assert";
 import fs from "node:fs";
 import os from "node:os";
@@ -133,7 +134,7 @@ async function post(batchId, body, auth = CRM_A) {
 let seq = 0;
 async function newBatch(tenantId = TA) {
   const ref = `BR-D${++seq}`;
-  const b = await BatchDetail.create({
+  const b = await seedBatchDetail(BatchDetail, {
     tenantId, type: "deduction", batchDate: new Date("2026-03-01"), paymentDate: new Date("2026-03-01"),
     referenceNumber: ref, description: `Example ${ref}`, createdBy: "staff-1", batchPayments: [],
   });

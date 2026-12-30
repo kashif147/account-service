@@ -11,6 +11,7 @@
 // `git ls-tree -r` of the rollback commit) and ROLLBACK_IMAGE_TEST_DB_URL a throwaway replica set on an
 // internal network; nothing else is reachable.
 import crypto from "node:crypto";
+import { seedBatchDetail } from "./helpers/seedBatchDetail.mjs";
 import test, { after, before } from "node:test";
 import assert from "node:assert";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -110,7 +111,7 @@ function callCrm(handler, { params = {}, body = {} } = {}) {
 
 async function newBatch({ amounts = [1000, 2000, 3000], status = "pending" } = {}) {
   seq += 1;
-  return BatchDetail.create({
+  return seedBatchDetail(BatchDetail, {
     tenantId: TENANT,
     type: BATCH_TYPE,
     referenceNumber: `RB-REF-${seq}`,

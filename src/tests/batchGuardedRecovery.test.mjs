@@ -4,6 +4,7 @@
 // never resumed; graceful shutdown stops at a payment boundary. Throwaway single-node replica set,
 // fictional data. Run: npm run test:node -- src/tests/batchGuardedRecovery.test.mjs
 import test, { after, beforeEach } from "node:test";
+import { seedBatchDetail } from "./helpers/seedBatchDetail.mjs";
 import assert from "node:assert";
 
 const { startLedgerDb, TENANT } = await import("./helpers/ledgerTestDb.mjs");
@@ -26,7 +27,7 @@ let seq = 0;
 
 async function newBatch({ amounts = [1000, 2000, 3000], status = "queued", extra = {} } = {}) {
   seq += 1;
-  return BatchDetail.create({
+  return seedBatchDetail(BatchDetail, {
     tenantId: TENANT,
     type: BATCH_TYPE,
     referenceNumber: `GR-REF-${seq}`,
