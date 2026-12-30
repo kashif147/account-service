@@ -58,7 +58,8 @@ export async function startLedgerDb(dbName) {
       /* mongod still closing */
     }
   };
-  return { mongoose, models, stop };
+  // uri: for a child process that must use the same throwaway database (rollback compatibility)
+  return { mongoose, models, stop, uri };
 }
 
 export const invoiceLines = (memberId, amount) => [

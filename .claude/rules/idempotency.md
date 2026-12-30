@@ -162,7 +162,7 @@ interruption freezes it (`BATCH_RECOVERY_EXHAUSTED`, completion event status fai
 waiting for its retry does not hold the queue. Legacy (protocol 1) and failed batches are never resumed.
 SIGTERM / SIGINT drain the running batch (`drainBatchProcessing`: it stops at the next payment boundary and
 gets a retry). Matrix: `src/tests/batchGuardedRecovery.test.mjs`, crash points in `batchCreateDuplicate.test.mjs`
-(each crash point now resumes and completes with every payment once). Rollback: docs/design/BATCH_POSTING_ROLLBACK_PLAN.md. An uncertain commit
+(each crash point now resumes and completes with every payment once). Rollback: docs/design/BATCH_POSTING_ROLLBACK_PLAN.md; before running an earlier image, `scripts/batch-rollback-freeze.js` (dry run by default; `--apply --expect-db --from-image --to-image`, service stopped, refuses while an old-protocol batch is in progress) freezes validation-failed batches (marker) and protocol-2 batches in progress (failed + marker + reconciliation) and writes a counts-only receipt. A recovery state without the protocol marker is never retried and is frozen by the lease recovery like a legacy batch. Matrix: `src/tests/batchRollbackCompat.test.mjs` runs the rollback image's own code (1dcceb0, tree checked) in a child process against those states. An uncertain commit
 is resolved by the posting key. Counts come from the posting state; `processed` only when posted + rejected =
 payments and the batch reconciles with the ledger (`checkBatchPostingIntegrity`, also run before posting).
 Payment ids must be present and distinct. Validation-failed (owner 2026-12-29,

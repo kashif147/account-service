@@ -55,8 +55,15 @@ const lastProgress = (b) => b.processingProgressAt || b.processingStartedAt || b
  * Returns the batches classified by this call.
  */
 export async function recoverInterruptedBatches({ now = new Date(), leaseMs = batchProcessLeaseMs() } = {}) {
-  // a protocol-2 batch waiting for its guarded retry is not interrupted again by waiting
-  const candidates = await BatchDetail.find({ isDeleted: false, batchStatus: "processing_in_progress", recoveryState: { $ne: RECOVERY_PENDING } })
+  // a protocol-2 batch waiting for its guarded retry is not interrupted again by waiting. Only with the
+  // protocol marker: a batch carrying a recovery state without it is never retried, so it is classified
+  // here like any legacy batch (frozen) rather than left waiting forever (owner 2026-12-30: the marker is
+  // enforced throughout recovery)
+  const candidates = await BatchDetail.find({
+    isDeleted: false,
+    batchStatus: "processing_in_progress",
+    $nor: [{ recoveryState: RECOVERY_PENDING, postingProtocol: 2 }],
+  })
     .select("_id tenantId processingClaimId processingProgressAt processingStartedAt postingStartedAt updatedAt createdAt processedTransactions failedTransactions totalTransactions postingRefs postingProtocol queuedBy createdBy description referenceNumber")
     .lean();
   const classified = [];
