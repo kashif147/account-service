@@ -476,6 +476,9 @@ export async function createBatchDetail(req, res) {
     });
   } catch (error) {
     logger.error({ err: error.message }, "[BatchDetail] create error");
+    if (error?.code === "BATCH_TRANSACTIONS_UNAVAILABLE") {
+      return res.status(503).json({ success: false, code: error.code, message: error.message });
+    }
     return res.status(500).json({
       success: false,
       message: "Failed to create batch",
@@ -501,6 +504,7 @@ export async function deleteBatchDetail(req, res) {
     // Mongo + Azure cannot share one transaction; we delete Mongo first and restore
     // the full document if blob removal throws (compensating "rollback").
     const deleted = await BatchDetail.findOneAndDelete(filter).lean();
+    if (!deleted && (await isStamped(batchDetailId))) return maintenanceRefusal(res);
 
     if (deleted) {
       if (deleted.fileBlobPath && azureBlob.isConfigured) {
@@ -1012,7 +1016,14 @@ export async function excludeBatchPaymentsToExceptions(req, res) {
         batch.batchExceptions.push(ex);
       }
     }
-    await batch.save();
+    try {
+      await batch.save();
+    } catch (err) {
+      // the save's filter carries the maintenance fence: a stamped batch is not saved (nothing changed)
+      // (mongoose reports a save that matched nothing as DocumentNotFoundError, or VersionError for array changes)
+      if (["DocumentNotFoundError", "VersionError"].includes(err?.name) && (await isStamped(batch._id))) return maintenanceRefusal(res);
+      throw err;
+    }
 
     const updated = await loadBatchDetailEnriched(batch._id, req, tenantId);
     const createdByName = await resolveCreatedByName(

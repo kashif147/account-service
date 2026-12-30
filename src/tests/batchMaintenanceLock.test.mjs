@@ -11,10 +11,26 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import http from "node:http";
 import { seedBatchDetail } from "./helpers/seedBatchDetail.mjs";
+
+// stub profile-service (member lookups of add-profile / resolve-exception): every asked number is one fictional member
+const profileSvc = http.createServer((req, res) => {
+  let body = "";
+  req.on("data", (d) => (body += d));
+  req.on("end", () => {
+    const asked = (JSON.parse(body || "{}").membershipNumbers || [])[0] || "MLX1";
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ data: [{ _id: "0000000000000000000000a1", membershipNumber: asked, personalInfo: { forename: "Alex", surname: "Example" }, contactInfo: {}, professionalDetails: {}, preferences: {} }] }));
+  });
+});
+await new Promise((r) => profileSvc.listen(0, "127.0.0.1", r));
+after(() => profileSvc.close());
 
 const { startLedgerDb, TENANT } = await import("./helpers/ledgerTestDb.mjs");
 const { mongoose, models, stop, uri: dbUrl } = await startLedgerDb("batch_maintenance_lock_test");
+// after the helper (it points PROFILE_SERVICE_URL at an unresolvable host): the stub above
+process.env.PROFILE_SERVICE_URL = `http://127.0.0.1:${profileSvc.address().port}`;
 const { default: BatchDetail, ensureBatchIdempotencyIndex } = await import("../models/batch.detail.model.js");
 const { default: BatchMaintenanceGuard, MAINTENANCE_GUARD_ID } = await import("../models/batchMaintenanceGuard.model.js");
 const { default: BatchPaymentPosting } = await import("../models/batchPaymentPosting.model.js");
@@ -414,6 +430,82 @@ test("lock: refused without an acknowledgement, and even with serviceDownConfirm
     assert.deepEqual(after[i], snapshot[i], "no batch changed by any write path");
   }
   assert.equal(await BatchDetail.collection.countDocuments({ referenceNumber: "ML-LOCKED" }), 0);
+});
+
+test("a handler reached past the route check (no wrapper) on a stamped batch answers BATCH_MAINTENANCE and changes nothing: create, queue, add-profile, exclude, resolve, reset, delete", async () => {
+  const P = await newBatch({ status: "pending", extra: { batchExceptions: [{ fileRow: { membershipNumber: "EXC-1", valueForPeriodSelected: 900, rowIndex: 9 } }] } });
+  const VF = await newBatch({ status: "validation_failed", extra: { validationFailedAt: new Date(), validationFailureCode: "BATCH_PAYMENT_IDS_INVALID" } });
+  const lockId = nextLock();
+  await maint.beginDrain({ lockId, by: "test" });
+  assert.equal((await maint.lockAfterDrain({ lockId, by: "test", serviceDownConfirmed: true })).ok, true);
+  const direct = (handler, { params = {}, body = {} } = {}) => new Promise((resolve, reject) => {
+    const res = { statusCode: 200, status(c) { this.statusCode = c; return this; }, json(p) { resolve({ status: this.statusCode, body: p }); return this; } };
+    const req = { params, body, query: {}, headers: {}, tenantId: TENANT, ctx: { tenantId: TENANT }, user: { userType: "CRM", userId: "fictional-finance", tenantId: TENANT } };
+    Promise.resolve(handler(req, res)).catch(reject);
+  });
+  const id = String(P._id);
+  const before = await BatchDetail.collection.find({}).sort({ _id: 1 }).toArray();
+  for (const [name, h, opts] of [
+    ["create", ctl.createBatchDetail, { body: createBody("ML-DIRECT", "key-direct-000001") }],
+    ["queue", ctl.processBatchDetail, { params: { batchDetailId: id } }],
+    ["add-profile", ctl.addPaymentToBatch, { params: { batchDetailId: id }, body: { membershipNumber: "MLX1", memberName: "Alex Example", badgeReferenceNumber: P.referenceNumber, amountCents: 1000, idempotencyKey: "key-direct-add-01" } }],
+    ["exclude", ctl.excludeBatchPaymentsToExceptions, { params: { batchDetailId: id }, body: { paymentEntryIds: [String(P.batchPayments[0]._id)] } }],
+    ["resolve", ctl.resolveBatchException, { params: { batchDetailId: id }, body: { membershipNumber: "MLX1", exceptionMembershipNumber: "EXC-1" } }],
+    ["reset", ctl.resetBatchValidation, { params: { batchDetailId: String(VF._id) }, body: { reason: "ids corrected" } }],
+    ["delete", ctl.deleteBatchDetail, { params: { batchDetailId: id } }],
+  ]) {
+    const out = await direct(h, opts);
+    assert.equal(out.status, 503, `${name}: ${out.status} ${JSON.stringify(out.body)}`);
+    assert.equal(out.body.code, "BATCH_MAINTENANCE", name);
+  }
+  assert.deepEqual(await BatchDetail.collection.find({}).sort({ _id: 1 }).toArray(), before, "no batch changed, none created");
+  await maint.releaseLock({ lockId, by: "test" });
+});
+
+test("acknowledgement: a write request counts as running from before its guard read, so a request that read open just before the drain began is never missed", async () => {
+  const realFindOne = BatchMaintenanceGuard.collection.findOne.bind(BatchMaintenanceGuard.collection);
+  let release;
+  const gate = new Promise((r) => (release = r));
+  let paused = false;
+  let reachedRead;
+  const atRead = new Promise((r) => (reachedRead = r));
+  BatchMaintenanceGuard.collection.findOne = async (...a) => {
+    if (!paused) {
+      paused = true;
+      reachedRead();
+      await gate; // the request's guard read, held until after the drain began and the acknowledgement was taken
+      return null; // what it read before the drain: absent = open
+    }
+    return realFindOne(...a);
+  };
+  let pending;
+  try {
+    pending = create("ML-ACK-GAP", "key-ack-gap-00001");
+    await atRead;
+    const lockId = nextLock();
+    assert.equal((await maint.beginDrain({ lockId, by: "test" })).ok, true);
+    await maint.acknowledgeMaintenance({ lockId });
+    assert.equal(Object.values((await guard()).acks)[0].running, true, "the request in its guard read is counted");
+    assert.equal((await maint.lockAfterDrain({ lockId, by: "test" })).ok, false);
+    release();
+    const out = await pending;
+    assert.equal(out.status, 503, "its creation is refused by the guard");
+    // the count drops when the handler has finished (after its response was sent)
+    for (let i = 0; i < 100 && maint.inFlightBatchWrites() > 0; i += 1) await sleep(10);
+    assert.equal(maint.inFlightBatchWrites(), 0);
+    await maint.acknowledgeMaintenance({ lockId });
+    assert.equal(Object.values((await guard()).acks)[0].running, false);
+    assert.equal(await BatchDetail.collection.countDocuments({ referenceNumber: "ML-ACK-GAP" }), 0);
+  } finally {
+    BatchMaintenanceGuard.collection.findOne = realFindOne;
+    release?.();
+  }
+});
+
+test("guard creation race: concurrent first-ever entries all succeed (the one whose upsert collides runs again)", async () => {
+  const outs = await Promise.all(Array.from({ length: 8 }, (_, i) => create(`ML-FIRST-${i}`, `key-first-${String(i).padStart(7, "0")}`)));
+  assert.deepEqual(outs.map((o) => o.status), Array(8).fill(201), JSON.stringify(outs.map((o) => [o.status, o.body?.code])));
+  assert.equal((await guard()).entrySeq, 8);
 });
 
 test("restart: a freshly started process respects the lock held in the database (its cron claims nothing), and processes the batch once the lock is released", async () => {

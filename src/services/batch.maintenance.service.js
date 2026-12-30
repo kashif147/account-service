@@ -22,6 +22,7 @@ import mongoose from "mongoose";
 import BatchMaintenanceGuard, { MAINTENANCE_GUARD_ID } from "../models/batchMaintenanceGuard.model.js";
 import BatchDetail from "../models/batch.detail.model.js";
 import logger from "../config/logger.js";
+import { AppError } from "../errors/AppError.js";
 
 export const MAINTENANCE_CODE = "BATCH_MAINTENANCE";
 export const OUTCOME_UNCERTAIN_CODE = "BATCH_OUTCOME_UNCERTAIN";
@@ -80,7 +81,23 @@ export function setEntryGuardFaultForTests(fault) {
   entryFault = fault;
 }
 
+class GuardCreatedConcurrently extends Error {}
+
 export async function withBatchEntryGuard(fn) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await runGuardedEntry(fn);
+    } catch (err) {
+      if (err?.code === 20 || /Transaction numbers are only allowed/i.test(err?.message || "")) {
+        // the database cannot run the guarded entry's transaction: nothing was written (fail closed)
+        throw new AppError("Batch transactions are unavailable: nothing was changed", 503, "BATCH_TRANSACTIONS_UNAVAILABLE");
+      }
+      if (!(err instanceof GuardCreatedConcurrently) || attempt >= 3) throw err;
+    }
+  }
+}
+
+async function runGuardedEntry(fn) {
   const fault = process.env.NODE_TEST_CONTEXT ? entryFault : null;
   const session = await mongoose.startSession();
   session.batchEntryGuarded = true;
@@ -95,8 +112,13 @@ export async function withBatchEntryGuard(fn) {
             { session, upsert: true }
           );
         } catch (err) {
-          // the guard exists and is not open: the upsert's insert collides with it
-          if (isDuplicateKey(err)) throw new BatchMaintenanceError("not open");
+          // the guard exists and is not open: the upsert's insert collides with it. (Two first-ever entries racing
+          // to create the guard can also collide: then it is open, and the entry is run again.)
+          if (isDuplicateKey(err)) {
+            const g = await BatchMaintenanceGuard.collection.findOne({ _id: MAINTENANCE_GUARD_ID });
+            if (g?.state === "open") throw new GuardCreatedConcurrently();
+            throw new BatchMaintenanceError(g?.state || "not open");
+          }
           throw err;
         }
         out = await fn(session);
@@ -240,10 +262,12 @@ export function maintenanceRefusal(res) {
  */
 export function batchWriteRoute(handler) {
   const wrapped = async function batchMaintenanceWrite(req, res, next) {
-    const m = await readMaintenanceState();
-    if (!m.open) return maintenanceRefusal(res);
+    // counted BEFORE the guard is read: a request whose read returns "open" just before the drain begins is
+    // already visible to an acknowledgement taken in that gap (it reports running)
     inFlightWrites += 1;
     try {
+      const m = await readMaintenanceState();
+      if (!m.open) return maintenanceRefusal(res);
       await handler(req, res, next);
     } catch (err) {
       if (err instanceof BatchMaintenanceError && !res.headersSent) return maintenanceRefusal(res);

@@ -31,3 +31,14 @@ test("standalone mongod: posting is refused, 503 LEDGER_TRANSACTIONS_UNAVAILABLE
   assert.equal(await models.MatBal.countDocuments({ tenantId: TENANT }), 0);
   assert.equal(await models.OutboxEvent.countDocuments({}), 0);
 });
+
+test("standalone mongod: a guarded batch entry (creation, queueing, claims) is refused, 503 BATCH_TRANSACTIONS_UNAVAILABLE, nothing written", async () => {
+  const { default: BatchDetail } = await import("../models/batch.detail.model.js");
+  const { withBatchEntryGuard } = await import("../services/batch.maintenance.service.js");
+  await assert.rejects(
+    withBatchEntryGuard((session) => BatchDetail.create([{ tenantId: TENANT, type: BatchDetail.schema.path("type").enumValues[0], referenceNumber: "STANDALONE", batchDate: new Date(), paymentDate: new Date(), createdBy: "fictional" }], { session })),
+    (err) => err.status === 503 && err.code === "BATCH_TRANSACTIONS_UNAVAILABLE"
+  );
+  assert.equal(await BatchDetail.collection.countDocuments({}), 0);
+  assert.equal(await mongoose.connection.db.collection("batchMaintenanceGuards").countDocuments({}), 0);
+});

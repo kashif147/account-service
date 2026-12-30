@@ -14,7 +14,13 @@
 // otherwise refused, nothing changed. After the freeze, a second quiet window: any write since the freeze makes
 // the run incomplete (no receipt). The window is at least two cron intervals of this process's configuration.
 // The result holds counts only (no member, payment or amount data), for the receipt.
+// Enforced quiescence (owner 2026-12-30): --apply refuses unless batch maintenance is LOCKED under the given lock id
+// (scripts/batch-maintenance.js begin + lock): nothing of the current code can then create, queue, claim or write a
+// batch, and every batch carries the lock's stamp. The freeze writes through the raw driver with that stamp in each
+// filter (the model's fence refuses every write to a stamped batch, by design). The quiet windows remain, for a
+// writer that does not know the lock (an earlier image, a script).
 import BatchDetail from "../models/batch.detail.model.js";
+import { readMaintenanceState } from "./batch.maintenance.service.js";
 import BatchPaymentPosting from "../models/batchPaymentPosting.model.js";
 import { batchProcessLeaseMs } from "./batch.recovery.service.js";
 
@@ -40,10 +46,12 @@ const VALIDATION_REASON = `${ROLLBACK_FREEZE_PREFIX}: validation-failed batch fr
 
 const inProgress = { isDeleted: false, batchStatus: "processing_in_progress", processingFailedAt: null };
 
-export async function rollbackFreeze({ apply = false, now = new Date(), quietMs = DEFAULT_QUIET_MS, onPhase = () => {} } = {}) {
+export async function rollbackFreeze({ apply = false, lockId = null, now = new Date(), quietMs = DEFAULT_QUIET_MS, onPhase = () => {} } = {}) {
   if (!(quietMs >= minQuietMs())) throw new Error(`quiet window ${quietMs} ms is shorter than two cron intervals (${minQuietMs()} ms)`);
+  const m = await readMaintenanceState();
   const result = {
     apply,
+    maintenance: { state: m.state, lockId: m.lockId ?? null },
     at: now.toISOString(),
     quietMs,
     activeWorkers: 0,
@@ -55,6 +63,11 @@ export async function rollbackFreeze({ apply = false, now = new Date(), quietMs 
     queued: 0,
     refused: null,
   };
+  if (apply && !(lockId && m.state === "locked" && m.lockId === lockId)) {
+    result.refused = `batch maintenance is not locked under ${lockId || "(no --lock-id)"} (state ${m.state}): begin and lock it first (scripts/batch-maintenance.js); nothing changed`;
+    return result;
+  }
+  const stamped = apply ? { maintenanceLockId: lockId } : {};
   const m0 = await writeWatermark(); // the window starts at this baseline, then it is announced
   onPhase("quiet-before");
   await wait(quietMs);
@@ -91,22 +104,23 @@ export async function rollbackFreeze({ apply = false, now = new Date(), quietMs 
   }
 
   for (const b of vf) {
-    const r = await BatchDetail.updateOne(
-      { _id: b._id, isDeleted: false, batchStatus: "validation_failed", processingFailedAt: null, validationFailedAt: b.validationFailedAt ?? null },
-      { $set: { processingFailedAt: now, processingFailureReason: VALIDATION_REASON } }
+    const r = await BatchDetail.collection.updateOne(
+      { _id: b._id, isDeleted: false, batchStatus: "validation_failed", processingFailedAt: null, validationFailedAt: b.validationFailedAt ?? null, ...stamped },
+      { $set: { processingFailedAt: now, processingFailureReason: VALIDATION_REASON, updatedAt: now } }
     );
     if (r.matchedCount === 1) result.validationFailed.frozen += 1;
     else result.validationFailed.changedMeanwhile += 1;
   }
   for (const b of p2) {
     const posted = await BatchPaymentPosting.countDocuments({ tenantId: String(b.tenantId), batchDetailId: String(b._id), state: "posted" });
-    const r = await BatchDetail.updateOne(
+    const r = await BatchDetail.collection.updateOne(
       {
         _id: b._id,
         ...inProgress,
         postingProtocol: 2,
         processingClaimId: b.processingClaimId ?? null,
         processingProgressAt: b.processingProgressAt ?? null,
+        ...stamped,
       },
       {
         $set: {
@@ -118,6 +132,7 @@ export async function rollbackFreeze({ apply = false, now = new Date(), quietMs 
           processingFailureReason: `${ROLLBACK_FREEZE_PREFIX}: protocol-2 batch frozen before running an earlier image; ${posted} payment(s) posted per its posting state. Not resumed; finance reconciles it.`,
           recoveryState: null,
           recoveryNotBefore: null,
+          updatedAt: now,
         },
         $push: { recoveryHistory: { at: now, attempt: 0, cause: ROLLBACK_FREEZE_PREFIX, outcome: "frozen" } },
       }

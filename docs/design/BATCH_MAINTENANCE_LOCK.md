@@ -1,7 +1,12 @@
 # Batch maintenance lock and single shutdown coordinator
 
-Status: implemented on a review branch (stacked on the guarded-recovery PR). Not deployed. Sections 7-9 are
-**proposals for separate approval**: nothing in them is implemented.
+Status: implemented on a review branch (stacked on the guarded-recovery PR). Not deployed. Sections 7-9 and
+proposal D are **proposals for separate approval**: nothing in them is implemented.
+
+**Not met by this change (owner requirement, 2026-12-30): "the legacy service cannot receive new processing work
+during rollback".** The rollback image (1dcceb0) does not know the guard or the stamp: under the lock it still claims
+and processes a queued batch (proven by `batchRollbackCompat.test.mjs`, "the lock does not stop the rollback
+image"). Closing it needs a rule for queued batches before a rollback: proposal A.
 
 Owner requirements (2026-12-30): the rollback procedure must enforce quiescence. Batch creation and queueing are
 prevented atomically during maintenance, including requests already in flight. Every relevant worker and write path
@@ -51,6 +56,18 @@ Not allowed: locked -> draining, a release by another lock id, any step without 
   current lock's stamp when maintenance began meanwhile.
 - **Raw driver.** The raw driver (`BatchDetail.collection`) is used only by the maintenance procedure, the freeze
   script and that restore.
+- **The rollback freeze runs only under the lock.** `scripts/batch-rollback-freeze.js --apply` requires
+  `--lock-id` with the guard locked under that id. Otherwise it is refused before anything is read or changed. It
+  writes through the raw driver with the stamp in each filter. Its quiet windows remain, for a writer that does not
+  know the lock (the rollback image, a script). Writes by the current code during the windows match nothing, and
+  its creations are refused (tested).
+- **A request already past the route check before the lock** answers 503 `BATCH_MAINTENANCE` from every handler
+  and changes nothing. Tested on each handler directly: create, queue, add-profile, exclude, resolve,
+  reset-validation and delete.
+- **The acknowledgement cannot miss a request.** A write request is counted before it reads the guard, so a request
+  whose read returned "open" just before `begin` is reported as running (tested with a paused guard read).
+- **No transactions:** without transaction support (a standalone mongod) a guarded entry is refused with 503
+  `BATCH_TRANSACTIONS_UNAVAILABLE`, and nothing is written.
 
 ## 4. Uncertain commit outcomes
 
@@ -111,8 +128,7 @@ in Compose, which is a container setting and is not to be changed at this stage.
    redelivered (at least once; pre-existing). See section 9 for a proposal.
 4. **A consumer-path run stopped by shutdown or maintenance still sends a completion event.** The event carries
    `success: false`, although the batch will be retried. This is pre-existing c2 behaviour; the cron path sends none.
-5. **The rollback image does not know the guard or the stamp.** The rollback image (1dcceb0) ignores both, so this
-   lock does not stop it. See section 7.
+5. **The rollback image does not know the guard or the stamp.** See the note at the top and section 7.
 6. **New collection and fields.** New collection `batchMaintenanceGuards`, which appears at the first guarded entry
    after deployment (D-IDX: declared here; no index). New fields `batchdetails.maintenanceLockId` and
    `queueRequestId` (no index).
