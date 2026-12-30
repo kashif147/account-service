@@ -1202,3 +1202,144 @@ test("no direct batch posting remains: the handler and its separate posting func
   assert.ok(paths.length > 5, "the journal router was inspected");
   assert.ok(!paths.some((p) => /process-batch/i.test(String(p))), JSON.stringify(paths));
 });
+
+// ---- Intermittent 404 (found 2026-12-29 in a full run; fixed, not weakened): add-profile's push was
+// refused because an import was running, the import finished before the handler read why, and every
+// separate check then missed: 404 "not found" for an existing batch. Staged deterministically here.
+test("add-profile: an import that finishes right after the push was refused does not give 404; the payment is added once", { skip }, async () => {
+  const ref = "BR-ADD-IMPORT-RACE";
+  const id = await batchOf(ref, "add-import-race", 0);
+  await BatchDetail.updateOne({ _id: id, tenantId: TA }, { $set: { fileImportStatus: "importing", fileImportStartedAt: new Date() } });
+  const before = (await BatchDetail.findOne({ _id: id, tenantId: TA }).lean()).batchPayments.length;
+  const realUpdateOne = BatchDetail.updateOne;
+  let staged = false;
+  BatchDetail.updateOne = async function (filter, ...rest) {
+    const out = await realUpdateOne.call(this, filter, ...rest);
+    if (!staged && String(filter?._id) === String(id) && filter?.["batchPayments.idempotencyKey"]?.$ne && out.modifiedCount === 0) {
+      staged = true;
+      // the import completes between the refused push and the handler's look at why
+      await realUpdateOne.call(this, { _id: id, tenantId: TA }, { $set: { fileImportStatus: "completed" } });
+    }
+    return out;
+  };
+  let r;
+  try {
+    r = await addManual(id, ref, key("add-import-race-1"));
+  } finally {
+    BatchDetail.updateOne = realUpdateOne;
+  }
+  assert.ok(staged, "the race was staged");
+  assert.equal(r.status, 200, JSON.stringify(r.json));
+  const after = await BatchDetail.findOne({ _id: id, tenantId: TA }).lean();
+  assert.equal(after.batchPayments.length, before + 1);
+  assert.equal(after.batchPayments.filter((p) => p.idempotencyKey === key("add-import-race-1")).length, 1);
+  await BatchDetail.updateOne({ _id: id, tenantId: TA }, { $set: { batchStatus: "processed" } });
+});
+
+test("add-profile: an import still running is 503 BATCH_IMPORT_IN_PROGRESS and nothing is added", { skip }, async () => {
+  const ref = "BR-ADD-IMPORT-RUNNING";
+  const id = await batchOf(ref, "add-import-running", 0);
+  await BatchDetail.updateOne({ _id: id, tenantId: TA }, { $set: { fileImportStatus: "importing", fileImportStartedAt: new Date() } });
+  const before = (await BatchDetail.findOne({ _id: id, tenantId: TA }).lean()).batchPayments.length;
+  const r = await addManual(id, ref, key("add-import-running-1"));
+  assert.deepEqual([r.status, r.json?.code], [503, "BATCH_IMPORT_IN_PROGRESS"], JSON.stringify(r.json));
+  assert.equal((await BatchDetail.findOne({ _id: id, tenantId: TA }).lean()).batchPayments.length, before);
+  await BatchDetail.updateOne({ _id: id, tenantId: TA }, { $set: { fileImportStatus: "completed", batchStatus: "processed" } });
+});
+
+// ---- P0 (owner 2026-12-29): exclude-payments checked "pending" in code, then save()d the whole batch,
+// so a batch queued (or claimed) between the read and the save still had payments moved. Now one
+// conditional update: still pending, not marked, not importing, and still holding every selected row.
+const excludeRows = (id, paymentEntryIds) =>
+  fetch(`http://127.0.0.1:${port()}/api/batch-details/exclude-payments/${id}`, {
+    method: "POST",
+    headers: { authorization: CRM_A, "content-type": "application/json" },
+    body: JSON.stringify({ paymentEntryIds }),
+  }).then(async (x) => ({ status: x.status, json: await x.json().catch(() => null) }));
+const exclRows = async (id) => {
+  const b = await BatchDetail.findOne({ _id: id, tenantId: TA }).lean();
+  return { payments: b.batchPayments.map((p) => String(p._id)).sort(), exceptions: (b.batchExceptions || []).length };
+};
+const firstPaymentId = async (id) => String((await BatchDetail.findOne({ _id: id, tenantId: TA }).lean()).batchPayments[0]._id);
+
+test("exclude-payments refuses a queued, processing or processed batch and changes nothing", { skip }, async () => {
+  await settleOtherBatches();
+  for (const [n, status] of ["queued", "processing", "processing_in_progress", "processed", "Processed"].entries()) {
+    const id = await batchOf(`BR-EXCL-S${n}`, `excl-s${n}`, 1);
+    await BatchDetail.updateOne({ _id: id, tenantId: TA }, { $set: { batchStatus: status } });
+    const before = await exclRows(id);
+    const r = await excludeRows(id, [before.payments[0]]);
+    assert.deepEqual([r.status, r.json?.code], [400, "BATCH_NOT_PENDING"], `${status}: ${JSON.stringify(r.json)}`);
+    assert.deepEqual(await exclRows(id), before, status);
+    await BatchDetail.updateOne({ _id: id, tenantId: TA }, { $set: { batchStatus: "processed" } });
+  }
+});
+
+test("exclude-payments on a pending batch moves the rows once, also under concurrent requests", { skip }, async () => {
+  const id = await batchOf("BR-EXCL-PENDING", "excl-pending", 2); // 3 payments
+  const before = await exclRows(id);
+  const pid = before.payments[0];
+  const rs = await Promise.all([1, 2, 3].map(() => excludeRows(id, [pid])));
+  assert.equal(rs.filter((r) => r.status === 200).length, 1, JSON.stringify(rs.map((r) => [r.status, r.json?.code])));
+  for (const r of rs.filter((x) => x.status !== 200)) assert.ok([400, 409].includes(r.status), JSON.stringify(r.json));
+  const after = await exclRows(id);
+  assert.deepEqual(after.payments, before.payments.filter((p) => p !== pid));
+  assert.equal(after.exceptions, before.exceptions + 1);
+  await BatchDetail.updateOne({ _id: id, tenantId: TA }, { $set: { batchStatus: "processed" } });
+});
+
+test("exclude-payments refuses while the batch's file is being imported", { skip }, async () => {
+  const id = await batchOf("BR-EXCL-IMPORTING", "excl-importing", 1);
+  await BatchDetail.updateOne({ _id: id, tenantId: TA }, { $set: { fileImportStatus: "importing", fileImportStartedAt: new Date() } });
+  const before = await exclRows(id);
+  const r = await excludeRows(id, [before.payments[0]]);
+  assert.deepEqual([r.status, r.json?.code], [503, "BATCH_IMPORT_IN_PROGRESS"], JSON.stringify(r.json));
+  assert.deepEqual(await exclRows(id), before);
+  await BatchDetail.updateOne({ _id: id, tenantId: TA }, { $set: { fileImportStatus: "completed", batchStatus: "processed" } });
+});
+
+test("exclude-payments: a batch queued between the read and the update is not changed (the status is enforced in the update)", { skip }, async () => {
+  const id = await batchOf("BR-EXCL-RACE", "excl-race", 1);
+  const before = await exclRows(id);
+  const realFindOne = BatchDetail.findOne;
+  let raced = false;
+  BatchDetail.findOne = function (...a) {
+    const q = realFindOne.apply(this, a);
+    if (!raced && String(a[0]?._id) === String(id) && a[0]?.isDeleted === false && !q._mongooseOptions?.lean) {
+      raced = true;
+      return q.then(async (doc) => {
+        await BatchDetail.updateOne({ _id: id, tenantId: TA }, { $set: { batchStatus: "queued" } });
+        return doc;
+      });
+    }
+    return q;
+  };
+  let r;
+  try {
+    r = await excludeRows(id, [before.payments[0]]);
+  } finally {
+    BatchDetail.findOne = realFindOne;
+  }
+  assert.ok(raced, "the race was staged");
+  assert.deepEqual([r.status, r.json?.code], [400, "BATCH_NOT_PENDING"], JSON.stringify(r.json));
+  assert.deepEqual(await exclRows(id), before);
+  await BatchDetail.updateOne({ _id: id, tenantId: TA }, { $set: { batchStatus: "processed" } });
+});
+
+test("exclude-payments racing a process request: the job posts exactly the payments the batch held when queued, never an excluded one", { skip }, async () => {
+  await settleOtherBatches();
+  for (let round = 0; round < 5; round += 1) {
+    const ref = `BR-EXCL-VS-PROC-${round}`;
+    const id = await batchOf(ref, `excl-vs-proc-${round}`, 2); // 3 payments
+    const pid = await firstPaymentId(id);
+    const [ex, pr] = await Promise.all([excludeRows(id, [pid]), processBatch(id)]);
+    assert.ok([200, 400].includes(ex.status), JSON.stringify(ex.json));
+    assert.equal(pr.status, 202, JSON.stringify(pr.json));
+    const queued = await BatchDetail.findOne({ _id: id, tenantId: TA }).lean();
+    const held = queued.batchPayments.map((p) => String(p._id));
+    // exclusion either happened (row gone) or was refused (row still there): never half
+    assert.equal(held.includes(pid), ex.status !== 200);
+    await cronTick();
+    assert.equal(await batchGl(ref), held.length, `round ${round}: posted = payments held at queueing`);
+  }
+});
