@@ -1059,6 +1059,9 @@ export async function excludeBatchPaymentsToExceptions(req, res) {
  */
 export const MAX_MANUAL_PAYMENT_CENTS = 100000;
 
+// how many times add-profile re-tries its conditional push when the batch changed under it (see there)
+const ADD_PROFILE_PUSH_ATTEMPTS = 3;
+
 const ADD_PROFILE_SCOPE = "batch.add-profile";
 // Manual Payment Entry adds only to a batch that is still pending (P1, owner 2026-12-28): a queued,
 // processing or processed batch is never changed. Case-insensitive; a batch stored without a status
@@ -1356,66 +1359,74 @@ export async function addPaymentToBatch(req, res) {
     paymentEntry.addedBy = String(req.user?.userId || req.user?.id || req.user?.sub || "") || undefined;
     // never while the batch's file is being imported: the import replaces the batch's rows as a
     // whole and would drop this payment (an import stopped by a restart no longer blocks it)
-    const pushed = await BatchDetail.updateOne(
-      {
-        _id: batch._id,
-        tenantId,
-        isDeleted: false,
-        "batchPayments.idempotencyKey": { $ne: idempotencyKey },
-        $and: [
-          PENDING_BATCH,
-          {
-            $or: [
-              { fileImportStatus: { $ne: "importing" } },
-              { fileImportStartedAt: { $lt: new Date(Date.now() - BATCH_IMPORT_STALE_MS) } },
-            ],
-          },
-        ],
-      },
-      { $push: { batchPayments: paymentEntry } },
-    );
+    // The push is conditional; when it does not apply, the reason is read ONCE (one snapshot) and acted
+    // on. If that snapshot shows the push would now apply (an import that blocked it has just finished:
+    // the only change from blocked to allowed), the same conditional push is tried again, at most
+    // ADD_PROFILE_PUSH_ATTEMPTS times. Before this, the reason was checked with separate reads, and an
+    // import completing between them made every check miss: 404 "not found" for an existing batch.
     let replayed = false;
-    if (pushed.modifiedCount !== 1) {
-      const holder = await BatchDetail.exists({
-        _id: batch._id,
-        tenantId,
-        isDeleted: false,
-        "batchPayments.idempotencyKey": idempotencyKey,
-      });
-      if (!holder) {
-        const stillPending = await BatchDetail.exists({ _id: batch._id, tenantId, isDeleted: false, ...PENDING_BATCH });
-        if (!stillPending && (await BatchDetail.exists({ _id: batch._id, tenantId, isDeleted: false }))) {
-          // the batch has moved on (queued / processing / processed): this payment can never be added,
-          // so this request's own claim is retired and the answer is definitive
-          await IdempotencyRecord.updateOne(
-            { tenantId, scope: ADD_PROFILE_SCOPE, key: idempotencyKey, claimId: claimId ?? null, status: "pending" },
-            { $set: { status: "released" } },
-          );
-          return res.status(409).json({
-            success: false,
-            code: "BATCH_NOT_PENDING",
-            keyOutcome: await addProfileKeyOutcome(
-              await IdempotencyRecord.findOne({ tenantId, scope: ADD_PROFILE_SCOPE, key: idempotencyKey }).lean(),
-              tenantId,
-              idempotencyKey,
-            ),
-            message: "This batch is no longer pending (it has been queued or processed), so payments cannot be added to it. Nothing was added.",
-          });
-        }
-        const importing = await BatchDetail.exists({ _id: batch._id, tenantId, isDeleted: false, fileImportStatus: "importing" });
-        if (importing) {
-          return res.status(503).json({
-            success: false,
-            code: "BATCH_IMPORT_IN_PROGRESS",
-            message: "This batch's file is still being imported. The payment was not added; try again shortly.",
-          });
-        }
+    for (let attempt = 1; ; attempt += 1) {
+      const pushed = await BatchDetail.updateOne(
+        {
+          _id: batch._id,
+          tenantId,
+          isDeleted: false,
+          "batchPayments.idempotencyKey": { $ne: idempotencyKey },
+          $and: [
+            PENDING_BATCH,
+            {
+              $or: [
+                { fileImportStatus: { $ne: "importing" } },
+                { fileImportStartedAt: { $lt: new Date(Date.now() - BATCH_IMPORT_STALE_MS) } },
+              ],
+            },
+          ],
+        },
+        { $push: { batchPayments: paymentEntry } },
+      );
+      if (pushed.modifiedCount === 1) break;
+      const now = await BatchDetail.findOne({ _id: batch._id, tenantId })
+        .select("isDeleted batchStatus fileImportStatus fileImportStartedAt batchPayments.idempotencyKey")
+        .lean();
+      if (now && !now.isDeleted && (now.batchPayments || []).some((p) => p?.idempotencyKey === idempotencyKey)) {
+        replayed = true;
+        break;
+      }
+      if (!now || now.isDeleted) {
         return res.status(404).json({
           success: false,
           message: "Batch detail not found. Please check the batch ID.",
         });
       }
-      replayed = true;
+      if (!isPendingBatchStatus(now.batchStatus)) {
+        // the batch has moved on (queued / processing / processed): this payment can never be added,
+        // so this request's own claim is retired and the answer is definitive
+        await IdempotencyRecord.updateOne(
+          { tenantId, scope: ADD_PROFILE_SCOPE, key: idempotencyKey, claimId: claimId ?? null, status: "pending" },
+          { $set: { status: "released" } },
+        );
+        return res.status(409).json({
+          success: false,
+          code: "BATCH_NOT_PENDING",
+          keyOutcome: await addProfileKeyOutcome(
+            await IdempotencyRecord.findOne({ tenantId, scope: ADD_PROFILE_SCOPE, key: idempotencyKey }).lean(),
+            tenantId,
+            idempotencyKey,
+          ),
+          message: "This batch is no longer pending (it has been queued or processed), so payments cannot be added to it. Nothing was added.",
+        });
+      }
+      const importRunning =
+        now.fileImportStatus === "importing" &&
+        !(now.fileImportStartedAt && new Date(now.fileImportStartedAt).getTime() < Date.now() - BATCH_IMPORT_STALE_MS);
+      if (importRunning || attempt >= ADD_PROFILE_PUSH_ATTEMPTS) {
+        return res.status(503).json({
+          success: false,
+          code: "BATCH_IMPORT_IN_PROGRESS",
+          message: "This batch's file is still being imported. The payment was not added; try again shortly.",
+        });
+      }
+      // the snapshot says the push would now apply: try it again
     }
     // the payment is final only once this claim completes (compare-and-set on its claimId). If the
     // key was released meanwhile (this request stalled past ADD_PROFILE_KEY_RELEASE_MS), the
