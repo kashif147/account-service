@@ -24,6 +24,7 @@ const { mongoose, models, stop, uri } = await startLedgerDb("batch_rollback_comp
 const { default: BatchDetail } = await import("../models/batch.detail.model.js");
 const { default: BatchPaymentPosting } = await import("../models/batchPaymentPosting.model.js");
 const job = await import("../services/batch.process.job.service.js");
+const ctl = await import("../controllers/batch.detail.controller.js");
 const rec = await import("../services/batch.guardedRecovery.service.js");
 const { recoverInterruptedBatches } = await import("../services/batch.recovery.service.js");
 const cron = await import("../services/batch.processing.cron.service.js");
@@ -51,6 +52,19 @@ after(async () => {
   }
   await stop();
 });
+
+// controller call with a CRM finance caller (route middleware is covered in batchValidationFailed.test.mjs)
+function callCrm(handler, { params = {}, body = {} } = {}) {
+  return new Promise((resolve, reject) => {
+    const res = {
+      statusCode: 200,
+      status(c) { this.statusCode = c; return this; },
+      json(payload) { resolve({ status: this.statusCode, body: payload }); return this; },
+    };
+    const req = { params, body, query: {}, headers: {}, tenantId: TENANT, ctx: { tenantId: TENANT }, user: { userType: "CRM", userId: "fictional-finance", tenantId: TENANT } };
+    Promise.resolve(handler(req, res)).catch(reject);
+  });
+}
 
 async function newBatch({ amounts = [1000, 2000, 3000], status = "pending" } = {}) {
   seq += 1;
@@ -195,7 +209,8 @@ process.exit(0);
 function runFreezeScript(args) {
   const r = spawnSync(process.execPath, [path.join(repo, "scripts/batch-rollback-freeze.js"), ...args], {
     cwd: repo,
-    env: { PATH: process.env.PATH, NODE_ENV: "test", MONGO_URI: uri, RABBIT_URL: "amqp://127.0.0.1:1", LOG_LEVEL: "silent" },
+    // both names: the script prefers MONGODB_URI, and dotenv-flow never overrides a variable already set
+    env: { PATH: process.env.PATH, NODE_ENV: "test", MONGODB_URI: uri, MONGO_URI: uri, RABBIT_URL: "amqp://127.0.0.1:1", LOG_LEVEL: "silent" },
     encoding: "utf8",
     timeout: 60000,
   });
@@ -253,6 +268,8 @@ test("the rollback image (1dcceb0) never queues or processes a partially posted 
   await cron.tick();
   for (const b of [W, R, X, P]) assert.equal(await anyGl(b), before[b._id].any);
   for (const b of [W, R, X]) assert.equal((await reload(b)).batchStatus, "failed");
+  // the marker survives the rollback image and the roll-forward on every one of them
+  for (const b of [W, R, X, P]) assert.equal((await reload(b)).postingProtocol, 2, `${b.referenceNumber} keeps postingProtocol 2`);
 });
 
 test("freeze script (rollback plan 3.2): dry run changes nothing; --apply refuses while an old-protocol batch is in progress; then freezes validation-failed and protocol-2 in-progress batches with one compare-and-set each and writes a receipt without member data; the rollback image then refuses them", async () => {
@@ -301,13 +318,16 @@ test("freeze script (rollback plan 3.2): dry run changes nothing; --apply refuse
     assert.ok(f.processingFailedAt instanceof Date);
     assert.match(f.processingFailureReason, /^ROLLBACK_FREEZE: protocol-2 batch .* 1 payment\(s\) posted/);
   }
+  for (const b of [W, R]) assert.equal((await reload(b)).postingProtocol, 2, "the freeze keeps the marker");
   const receipt = fs.readFileSync(receiptFile, "utf8");
   const parsed = JSON.parse(receipt);
   assert.equal(parsed.kind, "batch-rollback-freeze");
   assert.equal(parsed.toImage, "sha256:15df6aa7b580-example");
   assert.doesNotMatch(receipt, /RBM\d|Fictional Member|RB-REF|profileId|amount/i, "counts only");
-  // a receipt is never overwritten
-  assert.notEqual(runFreezeScript([...args, `--receipt=${receiptFile}`]).status, 0);
+  // the refused run wrote no receipt; an existing receipt is never overwritten, checked before any change
+  assert.equal(fs.existsSync(path.join(receiptDir, "r1.json")), false);
+  assert.equal(runFreezeScript([...args, `--receipt=${receiptFile}`]).status, 2);
+  assert.equal(fs.readFileSync(receiptFile, "utf8"), receipt);
 
   // the rollback image now refuses all three; nothing is posted
   const glBefore = { W: await v2Gl(W), R: await v2Gl(R), V: await anyGl(V) };
@@ -318,8 +338,29 @@ test("freeze script (rollback plan 3.2): dry run changes nothing; --apply refuse
     assert.equal(o.final[b._id].marker, true);
   }
   assert.deepEqual([await v2Gl(W), await v2Gl(R), await anyGl(V)], [glBefore.W, glBefore.R, glBefore.V]);
-  // and the current code cannot reset the frozen validation-failed batch (marker): no image can process it
-  assert.equal((await reload(V)).batchStatus, "validation_failed");
+  // and the current code refuses to reset the frozen validation-failed batch (marker): no image processes it
+  const r = await callCrm(ctl.resetBatchValidation, { params: { batchDetailId: String(V._id) }, body: { reason: "after a rollback" } });
+  assert.ok(r.status >= 400 && r.status < 500, `reset refused: ${r.status} ${JSON.stringify(r.body)}`);
+  const v2After = await reload(V);
+  assert.equal(v2After.batchStatus, "validation_failed");
+  assert.ok(v2After.processingFailedAt instanceof Date);
+  assert.equal(await anyGl(V), 0);
+});
+
+test("the freeze script creates no index or collection, in a dry run or an apply", async () => {
+  const snap = async () => {
+    const out = {};
+    for (const c of await mongoose.connection.db.listCollections().toArray()) {
+      out[c.name] = (await mongoose.connection.db.collection(c.name).indexes()).map((i) => JSON.stringify(i)).sort();
+    }
+    return out;
+  };
+  const before = await snap();
+  assert.equal(runFreezeScript([]).status, 0);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "as-freeze-receipt-"));
+  const r = runFreezeScript(["--apply", "--expect-db=batch_rollback_compat_dev", "--from-image=sha256:a", "--to-image=sha256:b", `--receipt=${path.join(dir, "r.json")}`]);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.deepEqual(await snap(), before);
 });
 
 test("without the freeze, the rollback image queues and processes a validation-failed batch (it does not know the status): no duplicate, since nothing was posted before, but it bypasses the validation; this is why the plan requires the freeze before running it", async () => {
