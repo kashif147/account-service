@@ -6,9 +6,14 @@
 // again. It also covers the freeze script (rollback plan 3.2), roll-forward after the rollback image ran, and
 // the durability of the protocol marker. Throwaway single-node replica set, fictional data.
 // Run: npm run test:node -- src/tests/batchRollbackCompat.test.mjs
+// Isolated run inside the exact deployed image (scripts/test/rollback-image-isolated.sh): ROLLBACK_SRC_DIR is
+// the image's own /app (its source and node_modules, verified file by file against ROLLBACK_TREE_MANIFEST, a
+// `git ls-tree -r` of the rollback commit) and ROLLBACK_IMAGE_TEST_DB_URL a throwaway replica set on an
+// internal network; nothing else is reachable.
+import crypto from "node:crypto";
 import test, { after, before } from "node:test";
 import assert from "node:assert";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -19,8 +24,12 @@ const ROLLBACK_TREE_PREFIX = "e2237bb6b443"; // source tree of the allowlisted r
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
 const { startLedgerDb, TENANT } = await import("./helpers/ledgerTestDb.mjs");
+const SRC_DIR = process.env.ROLLBACK_SRC_DIR || null;
+const MANIFEST = process.env.ROLLBACK_TREE_MANIFEST || null;
+const EXTERNAL_DB = process.env.ROLLBACK_IMAGE_TEST_DB_URL || null;
+if (SRC_DIR && !MANIFEST) throw new Error("ROLLBACK_SRC_DIR needs ROLLBACK_TREE_MANIFEST (the rollback commit's tree listing)");
 // the database name ends in _dev: the freeze script's target guard admits DEV databases only
-const { mongoose, models, stop, uri } = await startLedgerDb("batch_rollback_compat_dev");
+const { mongoose, models, stop, uri } = await startLedgerDb("batch_rollback_compat_dev", { externalUrl: EXTERNAL_DB });
 const { default: BatchDetail } = await import("../models/batch.detail.model.js");
 const { default: BatchPaymentPosting } = await import("../models/batchPaymentPosting.model.js");
 const job = await import("../services/batch.process.job.service.js");
@@ -38,7 +47,39 @@ const oid = () => new mongoose.Types.ObjectId();
 let seq = 0;
 let wt = null;
 
+const gitBlobSha = (buf) => crypto.createHash("sha1").update(`blob ${buf.length}\0`).update(buf).digest("hex");
+// every file of the manifest that runs (src, scripts, bin, package files) is in dir with the same content, and
+// src holds no file the commit does not have
+function verifyAgainstManifest(dir, manifestFile) {
+  const RUNS = /^(src\/|scripts\/|bin\/|package\.json$|package-lock\.json$)/;
+  const wanted = new Map();
+  for (const line of fs.readFileSync(manifestFile, "utf8").split("\n")) {
+    const m = line.match(/^\d+ blob ([0-9a-f]{40})\t(.+)$/);
+    if (m && RUNS.test(m[2])) wanted.set(m[2], m[1]);
+  }
+  assert.ok(wanted.size > 100, `manifest lists ${wanted.size} files`);
+  const bad = [];
+  for (const [rel, sha] of wanted) {
+    const f = path.join(dir, rel);
+    if (!fs.existsSync(f)) bad.push(`missing ${rel}`);
+    else if (gitBlobSha(fs.readFileSync(f)) !== sha) bad.push(`differs ${rel}`);
+  }
+  const walk = (d) => fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.join(d, e.name)) : [path.join(d, e.name)]));
+  for (const f of walk(path.join(dir, "src"))) {
+    const rel = path.relative(dir, f).split(path.sep).join("/");
+    if (!wanted.has(rel)) bad.push(`extra ${rel}`);
+  }
+  assert.deepEqual(bad, [], "the rollback source differs from the rollback commit");
+  return wanted.size;
+}
+
 before(() => {
+  if (SRC_DIR) {
+    // the exact image's own code and node_modules (the probe file is written into the container's layer)
+    verifyAgainstManifest(SRC_DIR, MANIFEST);
+    wt = SRC_DIR;
+    return;
+  }
   const tree = execFileSync("git", ["-C", repo, "rev-parse", `${ROLLBACK_REF}^{tree}`]).toString().trim();
   assert.ok(tree.startsWith(ROLLBACK_TREE_PREFIX), `${ROLLBACK_REF} must be the rollback image's source tree (got ${tree})`);
   wt = fs.mkdtempSync(path.join(os.tmpdir(), "as-rollback-image-"));
@@ -47,7 +88,8 @@ before(() => {
   fs.symlinkSync(path.join(repo, "node_modules"), path.join(wt, "node_modules"));
 });
 after(async () => {
-  if (wt) {
+  if (wt && SRC_DIR) fs.rmSync(path.join(wt, "rollback-probe.mjs"), { force: true });
+  if (wt && !SRC_DIR) {
     try { execFileSync("git", ["-C", repo, "worktree", "remove", "--force", wt], { stdio: "ignore" }); } catch { /* already gone */ }
   }
   await stop();
@@ -206,18 +248,40 @@ process.exit(0);
   return JSON.parse(line.slice("PROBE_RESULT ".length));
 }
 
+// short windows for the test: cron interval 200 ms (quiet window >= 400 ms), lease 1 s
+const QUIET = "--quiet-ms=1500";
+// both names: the script prefers MONGODB_URI, and dotenv-flow never overrides a variable already set
+const freezeEnv = () => ({ PATH: process.env.PATH, NODE_ENV: "test", MONGODB_URI: uri, MONGO_URI: uri, RABBIT_URL: "amqp://127.0.0.1:1", LOG_LEVEL: "silent", BATCH_PROCESS_CRON_INTERVAL_MS: "200", BATCH_PROCESS_LEASE_MS: "1000" });
+const parseOut = (stdout) => {
+  const start = stdout.indexOf("{");
+  const end = stdout.lastIndexOf("}");
+  return start >= 0 ? JSON.parse(stdout.slice(start, end + 1)) : null;
+};
 function runFreezeScript(args) {
-  const r = spawnSync(process.execPath, [path.join(repo, "scripts/batch-rollback-freeze.js"), ...args], {
-    cwd: repo,
-    // both names: the script prefers MONGODB_URI, and dotenv-flow never overrides a variable already set
-    env: { PATH: process.env.PATH, NODE_ENV: "test", MONGODB_URI: uri, MONGO_URI: uri, RABBIT_URL: "amqp://127.0.0.1:1", LOG_LEVEL: "silent" },
-    encoding: "utf8",
-    timeout: 60000,
-  });
-  const start = r.stdout.indexOf("{");
-  const end = r.stdout.lastIndexOf("}");
-  return { status: r.status, out: start >= 0 ? JSON.parse(r.stdout.slice(start, end + 1)) : null, stdout: r.stdout, stderr: r.stderr };
+  const r = spawnSync(process.execPath, [path.join(repo, "scripts/batch-rollback-freeze.js"), QUIET, ...args], { cwd: repo, env: freezeEnv(), encoding: "utf8", timeout: 60000 });
+  return { status: r.status, out: parseOut(r.stdout), stdout: r.stdout, stderr: r.stderr };
 }
+// runs the script and calls onPhase(name) when it starts watching a quiet window (to write concurrently)
+function runFreezeScriptAsync(args, onPhase) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [path.join(repo, "scripts/batch-rollback-freeze.js"), QUIET, ...args], { cwd: repo, env: freezeEnv() });
+    let stdout = "";
+    let stderr = "";
+    const pending = [];
+    child.stdout.on("data", (d) => {
+      const before = stdout;
+      stdout += d;
+      for (const m of stdout.slice(Math.max(0, before.lastIndexOf("\n") + 1)).matchAll(/phase (quiet-before|quiet-after)/g)) pending.push(Promise.resolve(onPhase(m[1])));
+    });
+    child.stderr.on("data", (d) => { stderr += d; });
+    child.on("error", reject);
+    child.on("close", async (status) => {
+      await Promise.all(pending);
+      resolve({ status, out: parseOut(stdout), stdout, stderr });
+    });
+  });
+}
+const settle = () => BatchDetail.updateMany({ batchStatus: { $in: ["processing_in_progress", "validation_failed", "queued"] }, processingFailedAt: null }, { $set: { batchStatus: "processed" } });
 
 test("the rollback image (1dcceb0) never queues or processes a partially posted protocol-2 batch: waiting for a retry, resuming, or frozen; its lease recovery freezes the in-progress ones; a pending control batch is processed (the probe is live)", async () => {
   const W = await waiting();
@@ -282,6 +346,7 @@ test("freeze script (rollback plan 3.2): dry run changes nothing; --apply refuse
 
   const dry = runFreezeScript([]);
   assert.equal(dry.status, 0, dry.stderr);
+  assert.equal(dry.out.quietBefore, true);
   assert.equal(dry.out.apply, false);
   assert.equal(dry.out.validationFailed.found, 1);
   assert.equal(dry.out.protocol2InProgress.found, 2);
@@ -394,4 +459,59 @@ test("protocol marker is durable and enforced: the payment fence refuses a batch
   const f = await reload(b);
   assert.equal(f.batchStatus, "failed");
   assert.ok(f.processingFailedAt instanceof Date);
+});
+
+test("freeze races: a write during the quiet window before (an active worker or a new submission) refuses with nothing changed; a live worker refuses; a batch submitted after the freeze makes the run incomplete with no receipt", async () => {
+  await settle();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "as-freeze-receipt-"));
+  const args = (n) => ["--apply", "--expect-db=batch_rollback_compat_dev", "--from-image=sha256:a", "--to-image=sha256:b", `--receipt=${path.join(dir, `${n}.json`)}`];
+
+  // a worker makes progress while the script watches: refused, nothing changed
+  const V1 = await validationFailed();
+  const busy = await newBatch({ amounts: [700] });
+  const r1 = await runFreezeScriptAsync(args("r1"), async (phase) => {
+    if (phase === "quiet-before") await BatchDetail.updateOne({ _id: busy._id, tenantId: TENANT }, { $set: { description: "touched by a worker" } });
+  });
+  assert.equal(r1.status, 3, r1.stdout + r1.stderr);
+  assert.equal(r1.out.quietBefore, false);
+  assert.match(r1.out.refused, /changed during the quiet window/);
+  assert.equal((await reload(V1)).processingFailedAt, null, "nothing changed");
+  assert.equal(fs.existsSync(path.join(dir, "r1.json")), false);
+
+  // a new batch submitted while the script watches: refused too
+  const r2 = await runFreezeScriptAsync(args("r2"), async (phase) => {
+    if (phase === "quiet-before") await newBatch({ amounts: [800] });
+  });
+  assert.equal(r2.status, 3, r2.stdout + r2.stderr);
+  assert.equal((await reload(V1)).processingFailedAt, null);
+
+  // a live worker (progress inside the lease on a batch not waiting for a retry): refused
+  const live = await newBatch({ amounts: [900] });
+  await BatchDetail.updateOne({ _id: live._id, tenantId: TENANT }, { $set: { batchStatus: "processing_in_progress", postingProtocol: 2, processingClaimId: "live", processingProgressAt: new Date(Date.now() + 60000) } });
+  const r3 = await runFreezeScriptAsync(args("r3"), () => {});
+  assert.equal(r3.status, 3, r3.stdout + r3.stderr);
+  assert.match(r3.out.refused, /being processed now/);
+  assert.equal((await reload(V1)).processingFailedAt, null);
+  assert.equal((await reload(live)).batchStatus, "processing_in_progress", "a live worker's batch is never touched");
+  await BatchDetail.updateOne({ _id: live._id, tenantId: TENANT }, { $set: { batchStatus: "processed" } });
+
+  // a batch submitted after the freeze: incomplete, no receipt; what was frozen stays frozen (fail closed)
+  const r4 = await runFreezeScriptAsync(args("r4"), async (phase) => {
+    if (phase === "quiet-after") await newBatch({ amounts: [1000] });
+  });
+  assert.equal(r4.status, 4, r4.stdout + r4.stderr);
+  assert.equal(r4.out.quietAfter, false);
+  assert.match(r4.stderr, /INCOMPLETE: batch data changed after the freeze/);
+  assert.equal(fs.existsSync(path.join(dir, "r4.json")), false);
+  assert.ok((await reload(V1)).processingFailedAt instanceof Date);
+
+  // quiet: complete, receipt written
+  const r5 = await runFreezeScriptAsync(args("r5"), () => {});
+  assert.equal(r5.status, 0, r5.stdout + r5.stderr);
+  assert.deepEqual([r5.out.quietBefore, r5.out.quietAfter, r5.out.activeWorkers], [true, true, 0]);
+  assert.ok(fs.existsSync(path.join(dir, "r5.json")));
+  // a window shorter than two cron intervals is refused before anything is read or changed
+  const short = spawnSync(process.execPath, [path.join(repo, "scripts/batch-rollback-freeze.js"), "--quiet-ms=100"], { cwd: repo, env: freezeEnv(), encoding: "utf8", timeout: 60000 });
+  assert.equal(short.status, 2);
+  assert.match(short.stderr, /shorter than two cron intervals/);
 });

@@ -10,7 +10,11 @@
  * (owner D-IDX rule, 2026-12-30). Exit codes: 0 done (or dry run), 2 error, 3 refused (nothing changed),
  * 4 incomplete (a batch changed between the read and its update: stop, re-run the dry run, report).
  *
- *   node scripts/batch-rollback-freeze.js [--target-env=dev|uat]
+ * Races: the service must be stopped. The script refuses while a batch is being processed, and while
+ * batch data changes during a quiet window (--quiet-ms, default 90 s, at least two cron intervals); after
+ * the freeze a second window: any write since makes the run incomplete (exit 4, no receipt).
+ *
+ *   node scripts/batch-rollback-freeze.js [--target-env=dev|uat] [--quiet-ms=<ms>]
  *   node scripts/batch-rollback-freeze.js --apply --expect-db=<db> --from-image=<sha256:...> --to-image=<sha256:...> [--receipt=<path>]
  */
 import fs from "node:fs";
@@ -18,7 +22,7 @@ import path from "node:path";
 import dotenvFlow from "dotenv-flow";
 import mongoose from "mongoose";
 import { assertMigrationTarget } from "./lib/migrationTargetGuard.js";
-import { rollbackFreeze } from "../src/services/batch.rollbackFreeze.service.js";
+import { rollbackFreeze, DEFAULT_QUIET_MS } from "../src/services/batch.rollbackFreeze.service.js";
 
 dotenvFlow.config({ silent: true });
 
@@ -40,7 +44,8 @@ async function main() {
   await mongoose.connect(uri, { autoIndex: false, autoCreate: false, serverSelectionTimeoutMS: 10000 });
   try {
     const db = assertMigrationTarget(mongoose.connection.name, argv, { apply });
-    const result = await rollbackFreeze({ apply });
+    const quietMs = arg("quiet-ms") ? Number(arg("quiet-ms")) : DEFAULT_QUIET_MS;
+    const result = await rollbackFreeze({ apply, quietMs, onPhase: (p) => console.log(`[rollback-freeze] phase ${p}: watching for writes for ${quietMs} ms`) });
     const receipt = { kind: "batch-rollback-freeze", database: db, fromImage: arg("from-image") || null, toImage: arg("to-image") || null, ...result };
     console.log(JSON.stringify(receipt, null, 2));
     if (result.refused) {
@@ -49,8 +54,8 @@ async function main() {
       return;
     }
     const changed = result.validationFailed.changedMeanwhile + result.protocol2InProgress.changedMeanwhile;
-    if (apply && changed > 0) {
-      console.error(`[rollback-freeze] INCOMPLETE: ${changed} batch(es) changed between the read and the update; no receipt written. Stop and report.`);
+    if (apply && (changed > 0 || result.quietAfter !== true)) {
+      console.error(`[rollback-freeze] INCOMPLETE: ${changed > 0 ? `${changed} batch(es) changed between the read and the update` : "batch data changed after the freeze (a worker or a new submission)"}; no receipt written. Stop the service, report, run the dry run again.`);
       process.exitCode = 4;
       return;
     }
