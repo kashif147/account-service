@@ -93,9 +93,29 @@ const XLSX = (await import("xlsx")).default;
 const { default: GL } = await import("../models/glTransaction.model.js");
 const { default: MaterializedBalance } = await import("../models/materializedBalance.model.js");
 const journal = await import("../controllers/journal.controller.js");
+const { default: OutboxEvent } = await import("../models/outboxEvent.model.js");
+// Ledger invariant (permanent posting protection): tenant A's member balances, recomputed from every GL
+// entry, equal the stored materialized balances (zero rows ignored).
+async function assertLedgerMatchesBalances() {
+  const expected = new Map();
+  for (const t of await GL.find({ tenantId: TA }).lean()) {
+    const { totals } = journal.rollupMemberBalances({ date: t.date, entries: t.entries });
+    for (const [k, v] of totals) expected.set(k, (expected.get(k) || 0) + v);
+  }
+  const actual = new Map();
+  for (const b of await MaterializedBalance.find({ tenantId: TA }).lean()) {
+    const k = `${b.memberId}|${b.accountCode}|${b.bucket}|${b.year}|${b.ledgerDomain || "membership"}`;
+    actual.set(k, (actual.get(k) || 0) + b.amount);
+  }
+  const nonZero = (m) => new Map([...m].filter(([, v]) => v !== 0));
+  assert.deepEqual(nonZero(actual), nonZero(expected), "member balances differ from the ledger");
+}
 const { ensureTenantChartOfAccounts } = await import("../services/coaProvisioning.service.js");
 const { BATCH_IMPORT_STALE_MS } = await import("../controllers/batch.detail.controller.js");
 const { default: app } = await import("../app.js");
+// app.js starts the real batch cron (30 s interval) at import; the preload stops it only at teardown. Stop
+// it now: these tests drive processing themselves, and a background tick would claim their batches.
+(await import("../services/batch.processing.cron.service.js")).stopBatchProcessingCron();
 const appServer = app.listen(0, "127.0.0.1");
 await new Promise((r) => appServer.once("listening", r));
 
@@ -856,7 +876,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 for (const [killAt, recorded, posted] of [
   ["before-posting", 0, 0],
-  ["after-ledger-write", 1, 1],
+  // permanent posting protection: the ledger entry, its roll-up and its event are one transaction, so a
+  // crash right after the GL write commits none of them (before: 1 entry posted without its roll-up)
+  ["after-ledger-write", 1, 0],
   ["during-posting", 2, 1],
   ["after-posting", 3, 3],
 ]) {
@@ -876,6 +898,9 @@ for (const [killAt, recorded, posted] of [
     const entries = await GL.find({ tenantId: TA, memo: { $regex: `Ref: ${ref}( |$)` } }).select("docNo").lean();
     const recordedDocNos = new Set((dead.postingRefs || []).map((r) => r.docNo));
     assert.ok(entries.every((e) => recordedDocNos.has(e.docNo)), "a ledger entry without its reference");
+    // whatever the crash point: member balances equal the ledger, and each entry has its event queued
+    await assertLedgerMatchesBalances();
+    assert.equal(await OutboxEvent.countDocuments({ eventKey: { $in: entries.map((e) => `journal.created:${TA}:${e.docNo}`) } }), entries.length);
 
     // an independent batch queued behind the stranded one
     const nextRef = `BR-AFTER-${killAt.toUpperCase()}`;
@@ -920,11 +945,17 @@ test("a worker that keeps posting is never classified, however long ago its batc
   const realCreate = GL.create.bind(GL);
   const arrivals = [];
   const releases = [];
+  // per payment (docNo), not per call: the ledger transaction may be re-run after a transient error
+  const docNoOf = (a) => (Array.isArray(a[0]) ? a[0][0] : a[0])?.docNo;
+  const held = new Set();
   GL.create = async (...a) => {
-    await new Promise((release) => {
-      releases.push(release);
-      arrivals.shift()?.();
-    });
+    if (!held.has(docNoOf(a))) {
+      held.add(docNoOf(a));
+      await new Promise((release) => {
+        releases.push(release);
+        arrivals.shift()?.();
+      });
+    }
     return realCreate(...a);
   };
   const arrived = () => new Promise((r) => arrivals.push(r));
@@ -974,9 +1005,15 @@ test("a journal event that fails to publish after the ledger write: the payment'
   const entries = await GL.find({ tenantId: TA, memo: { $regex: `Ref: ${ref}( |$)` } }).select("docNo").lean();
   assert.equal(entries.length, 3, "the ledger entries were written");
   assert.deepEqual(new Set(entries.map((e) => e.docNo)), new Set(b.postingRefs.map((r) => r.docNo)), "each one's docNo is on the batch");
-  // pre-existing, recorded for the permanent fix: such a row is reported failed although its entry exists
+  // permanent posting protection: the journal event is queued in the outbox with the entry (same
+  // transaction), so a broker failure no longer fails the payment (before: 3 reported failed although
+  // their entries existed); the events stay PENDING until the broker is back
   assert.equal(b.batchStatus, "processed");
-  assert.equal(b.failedTransactions, 3);
+  assert.equal(b.failedTransactions, 0);
+  const queued = await OutboxEvent.find({ eventKey: { $in: entries.map((e) => `journal.created:${TA}:${e.docNo}`) } }).lean();
+  assert.equal(queued.length, 3);
+  assert.ok(queued.every((q) => q.status === "PENDING"));
+  await assertLedgerMatchesBalances();
 });
 
 test("a hung worker is classified; when it wakes it posts at most the payment in flight, recorded, and cannot overwrite the outcome", { skip }, async () => {
@@ -991,9 +1028,14 @@ test("a hung worker is classified; when it wakes it posts at most the payment in
   const gate = new Promise((r) => (wake = r));
   let reachedHang;
   const hanging = new Promise((r) => (reachedHang = r));
+  // n = distinct payments (docNos) reaching their GL write, not calls (a transaction may be re-run)
+  const seen = new Set();
   GL.create = async (...a) => {
-    n += 1;
-    if (n === 2) {
+    const d = (Array.isArray(a[0]) ? a[0][0] : a[0])?.docNo;
+    const first = !seen.has(d);
+    seen.add(d);
+    n = seen.size;
+    if (n === 2 && first) {
       reachedHang();
       await gate; // the worker hangs as it posts the second payment
     }

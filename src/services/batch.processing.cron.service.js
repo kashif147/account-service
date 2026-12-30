@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { runBatchProcessing } from "./batch.process.job.service.js";
 import { recoverInterruptedBatches } from "./batch.recovery.service.js";
 import logger from "../config/logger.js";
+import { ensureLedgerIntegrity } from "./ledgerIntegrityGate.service.js";
 
 const DEFAULT_INTERVAL_MS = 30 * 1000;
 
@@ -41,6 +42,12 @@ export async function tick() {
       .lean();
     if (inProgressBatch) return;
 
+    // fail closed (design 2.14): no batch is claimed until the ledger's unique indexes and transactions
+    // are confirmed, so a batch is never processed into a run of 503 posting failures.
+    if (!(await ensureLedgerIntegrity())) {
+      logger.error({ alert: "LEDGER_INTEGRITY_UNCONFIRMED" }, "[BatchCron] ledger integrity not confirmed; no batch claimed");
+      return;
+    }
     myClaim = randomUUID();
     next = await BatchDetail.findOneAndUpdate(
       {

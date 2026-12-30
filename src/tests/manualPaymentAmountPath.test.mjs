@@ -181,7 +181,9 @@ test.before(async () => {
     }
   }
   await mongoose.connection.db.dropDatabase();
+  // the ledger's unique indexes, as on a migrated database (posting is closed without them: design 2.14)
   await GL.syncIndexes();
+  await MaterializedBalance.syncIndexes();
   await ensureTenantChartOfAccounts(TENANT);
 });
 

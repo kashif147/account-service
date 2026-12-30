@@ -72,6 +72,16 @@ export async function connectDB(
   } catch (e) {
     logger.warn({ err: e.message, collection: "batchdetails" }, "Batch idempotency index creation failed");
   }
+  // Ledger integrity gate (design 2.14): confirmed at startup so a missing unique index or missing
+  // transaction support is alerted before the first posting; posting and batch claims stay closed (503)
+  // until it is confirmed, and it is re-checked on demand.
+  try {
+    const { ensureLedgerIntegrity, ledgerIntegrityState } = await import("../services/ledgerIntegrityGate.service.js");
+    const ok = await ensureLedgerIntegrity({ force: true });
+    logger.info({ gate: "ledger-integrity", confirmed: ok, reason: ledgerIntegrityState().reason }, "Ledger integrity gate checked at startup");
+  } catch (e) {
+    logger.warn({ err: e.message, gate: "ledger-integrity" }, "Ledger integrity startup check failed");
+  }
   return mongoose.connection;
 }
 

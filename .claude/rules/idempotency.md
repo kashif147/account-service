@@ -120,12 +120,27 @@ docNos are in the ledger), an error log with `alert: "BATCH_PROCESSING_INTERRUPT
 `batch.process.completed.v1` (failed, interrupted). It is never resumed. A worker still alive stops at its
 next write; at most the payment it was already posting lands (recorded). The cron no longer waits behind a
 classified batch. A failed or marked batch also refuses `exclude-payments` and `resolve-exception` (409). `resolve-exception` (P0, owner 2026-12-29) moves its exception rows with ONE conditional update (push the new payments, pull exactly those exception `_id`s), applied only while the batch is pending (`PENDING_BATCH`), has no failure marker, is not importing, and still holds those exceptions: a queued, processing or processed batch is 409 `BATCH_NOT_PENDING` (also when it moved on between the read and the write), an import in progress 503 `BATCH_IMPORT_IN_PROGRESS`, an exception already moved by a concurrent request 409 `BATCH_EXCEPTION_CHANGED`; nothing is changed in any of these. `exclude-payments` (P0, owner 2026-12-29) likewise moves the selected payments to exceptions with ONE conditional update (pull those payment `_id`s, push the exceptions) applied only while the batch's status is "pending" (any case), it has no failure marker, is not importing, and still holds every selected payment: otherwise 400 `BATCH_NOT_PENDING` (as before, now with a code, also when the status changed between the read and the write), 503 `BATCH_IMPORT_IN_PROGRESS`, or 409 `BATCH_PAYMENTS_CHANGED` (moved by a concurrent request); nothing is changed.
-Limits: the alert is a log line and an event (no monitoring system exists in this service); a crash right
-after a ledger write leaves that entry without its member-balance roll-up (written after it); a row whose
-entry was written but whose journal event failed is reported failed although its entry exists
-(pre-existing). These are for the permanent fix. The
-permanent fix (durable per-payment posting keys with database-level protection over the GL entry and the
-balance update) is still open. Possible duplicate batch (Option
+Limits: the alert is a log line and an event (no monitoring system exists in this service). Ledger
+transaction (permanent fix, part b; every posting path): `postBalancedJournal` writes the GL entry, its
+member-balance roll-up and its `journal.created.v1` event (outbox, `eventKey`
+`journal.created:{tenantId}:{docNo}`, published by the relay) in ONE multi-document transaction
+(`withLedgerTransaction`), so a crash leaves all or none, and a broker failure no longer fails a posting
+(the event waits PENDING). A concurrent posting of the same docNo or an uncertain commit outcome is
+answered by reading the entry back, never by posting again. Without transaction support (a standalone
+mongod) posting is refused, 503 `LEDGER_TRANSACTIONS_UNAVAILABLE`, nothing written. The two refund
+re-link functions move their lines and both roll-ups in one transaction, only if the entry is unchanged.
+Fail-closed gate (design 2.14, `services/ledgerIntegrityGate.service.js`): every ledger transaction
+(`withLedgerTransaction`) and every batch claim (cron and consumer path) first confirms, from the server's
+index list, the unique `{tenantId, docNo}` GL index, the unique balance key and the outbox `eventKey` index
+(the last is created there; the GL and balance indexes are only verified, they belong to the ledger-tenancy
+migration because `autoIndex` is off in production), and that a transaction runs. Until then posting is 503
+`LEDGER_INTEGRITY_UNCONFIRMED` (or `LEDGER_TRANSACTIONS_UNAVAILABLE`), nothing written, and no batch is
+claimed (a queued batch stays queued); re-checked on demand every `LEDGER_GATE_RECHECK_MS` (15 s).
+Matrix: `src/tests/ledgerIntegrityGate.test.mjs`. Entries written before this change: detection only. Matrix: `src/tests/ledgerTransaction.test.mjs`,
+`ledgerTransactionStandalone.test.mjs`; every throwaway test mongod is a single-node replica set
+(`scripts/test/replset-mongod.mjs`). Still open (next increments): durable per-payment batch posting
+keys (`batchPaymentPostings`), the worker-claim fence inside the same transaction, guarded resume,
+reconciliation and persistent alerts (docs/design/BATCH_POSTING_PERMANENT_FIX.md). Possible duplicate batch (Option
 C, 2026-12-29): with a new key, a non-deleted batch of the tenant with the same type, reference number
 (trimmed, case-insensitive), batch date and payment date (never one with this request's own key) gives
 409 `POSSIBLE_DUPLICATE` {kind: "batch", batchId, referenceNumber, type, batchStatus, createdAt,

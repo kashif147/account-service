@@ -12,6 +12,8 @@ const OutboxEventSchema = new Schema(
     routingKey: { type: String, required: true },
     data: { type: Schema.Types.Mixed, required: true },
     correlationId: { type: String },
+    // publish metadata (source, operation, action, ...) passed through to publishDomainEvent unchanged
+    metadata: { type: Schema.Types.Mixed, default: undefined },
     status: { type: String, enum: ["PENDING", "PUBLISHED"], default: "PENDING" },
     attempts: { type: Number, default: 0 },
     nextAttemptAt: { type: Date, default: Date.now },

@@ -2,6 +2,7 @@ import BatchDetail from "../models/batch.detail.model.js";
 import { randomUUID } from "node:crypto";
 import { runProcessBatchPayments, BatchClaimLostError } from "../controllers/journal.controller.js";
 import logger from "../config/logger.js";
+import { ensureLedgerIntegrity } from "./ledgerIntegrityGate.service.js";
 import { publisher } from "../rabbitMQ/index.js";
 
 const PROCESS_BATCH_CHUNK_SIZE =
@@ -57,6 +58,18 @@ export async function runBatchProcessing(
   options = {}
 ) {
   const alreadyClaimed = options?.alreadyClaimed === true;
+  // fail closed (design 2.14): nothing is claimed or posted until the ledger's unique indexes and
+  // transactions are confirmed; the batch stays as it is (a queued batch is claimed later by the cron).
+  if (!(await ensureLedgerIntegrity())) {
+    logger.error({ batchDetailId, alert: "LEDGER_INTEGRITY_UNCONFIRMED" }, "[BatchProcess] ledger integrity not confirmed; batch not processed");
+    return {
+      success: false,
+      processed: 0,
+      failed: 0,
+      code: "LEDGER_INTEGRITY_UNCONFIRMED",
+      message: "Ledger integrity is not confirmed: the batch was not processed",
+    };
+  }
   // Interrupted-processing containment (P0, owner 2026-12-29): every claim has its own id, and every
   // later write of this run is conditional on it (`owned`), so once the batch has been classified as
   // interrupted (batch.recovery.service.js) this run can neither post on nor overwrite the outcome.
