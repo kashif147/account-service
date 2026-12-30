@@ -944,11 +944,7 @@ export async function excludeBatchPaymentsToExceptions(req, res) {
     }
     const st = String(batch.batchStatus || "").trim().toLowerCase();
     if (st !== "pending") {
-      return res.status(400).json({
-        success: false,
-        message: "Batch can only be edited while status is pending",
-        batchStatus: batch.batchStatus,
-      });
+      return res.status(400).json(excludeNotPending(batch));
     }
 
     const payments = Array.isArray(batch.batchPayments) ? batch.batchPayments : [];
@@ -972,16 +968,55 @@ export async function excludeBatchPaymentsToExceptions(req, res) {
       });
     }
 
-    const removeSet = new Set(toMove.map((p) => String(p._id)));
-    batch.batchPayments = payments.filter((p) => !removeSet.has(String(p._id)));
-    batch.batchExceptions = batch.batchExceptions || [];
+    const exceptionsToAdd = [];
     for (const p of toMove) {
       const ex = batchPaymentProcess.batchPaymentEntryToException(p);
-      if (ex) {
-        batch.batchExceptions.push(ex);
-      }
+      if (ex) exceptionsToAdd.push(ex);
     }
-    await batch.save();
+    // One conditional update (P0, owner 2026-12-29): the rows move only if the batch is STILL pending
+    // ("pending", any case, as checked above), not marked failed, not being imported, and still holds
+    // every selected payment (two concurrent excludes move them once). Never a read-modify-save.
+    const moveIds = toMove.map((p) => p._id);
+    const moved = await BatchDetail.updateOne(
+      {
+        _id: batch._id,
+        tenantId,
+        isDeleted: false,
+        processingFailedAt: null,
+        batchStatus: { $regex: /^\s*pending\s*$/i },
+        "batchPayments._id": { $all: moveIds },
+        $or: [
+          { fileImportStatus: { $ne: "importing" } },
+          { fileImportStartedAt: { $lt: new Date(Date.now() - BATCH_IMPORT_STALE_MS) } },
+        ],
+      },
+      {
+        $pull: { batchPayments: { _id: { $in: moveIds } } },
+        $push: { batchExceptions: { $each: exceptionsToAdd } },
+      },
+    );
+    if (moved.modifiedCount !== 1) {
+      const now = await BatchDetail.findOne({ _id: batch._id, tenantId, isDeleted: false }).lean();
+      if (!now) {
+        return res.status(404).json({ success: false, message: "Batch not found. Please check the batch ID." });
+      }
+      if (isFailedProcessing(now)) return res.status(409).json(failedProcessingRefusal(now));
+      if (String(now.batchStatus || "").trim().toLowerCase() !== "pending") {
+        return res.status(400).json(excludeNotPending(now));
+      }
+      if (now.fileImportStatus === "importing") {
+        return res.status(503).json({
+          success: false,
+          code: "BATCH_IMPORT_IN_PROGRESS",
+          message: "This batch's file is being imported. Nothing was changed; try again shortly.",
+        });
+      }
+      return res.status(409).json({
+        success: false,
+        code: "BATCH_PAYMENTS_CHANGED",
+        message: "These payment rows were changed by another request (they may already be excluded). Nothing was changed; refresh the batch.",
+      });
+    }
 
     const updated = await loadBatchDetailEnriched(batch._id, req, tenantId);
     const createdByName = await resolveCreatedByName(
@@ -1453,6 +1488,15 @@ export async function addPaymentToBatch(req, res) {
 /** The same rule as PENDING_BATCH, for a batch already read: case-insensitive "pending", or no status. */
 export function isPendingBatchStatus(status) {
   return status == null || /^\s*pending\s*$/i.test(String(status));
+}
+
+function excludeNotPending(batch) {
+  return {
+    success: false,
+    code: "BATCH_NOT_PENDING",
+    message: "Batch can only be edited while status is pending",
+    batchStatus: batch.batchStatus,
+  };
 }
 
 function exceptionBatchNotPending(batch) {
