@@ -203,7 +203,17 @@ needs the legacy fence (section 7b, a database configuration change) or a gatewa
 **A database configuration change** (`collMod` on `batchdetails`), in its own PR. Installed only by the maintenance
 procedure while the lock is held, never by the service (no start, `connectDB` or index path touches it). Applying it
 on any environment needs its own approval, and the D-IDX before/after record of collections will show the collection
-option while it is installed.
+option while it is installed. The BW-1 maintenance workstream records collection options in its account inventory:
+a fence applied without its pins being taken again makes its pre-stop check hold, so any approved application is
+coordinated with that workstream first and its DEV / UAT pins are re-taken.
+
+**An existing validator is preserved.** The fence is installed as `{ $and: [existing, fence] }`, so every existing
+rule keeps applying; the existing validator (stored as canonical Extended JSON, so regexes and BSON types survive) and
+its `validationLevel` / `validationAction` are restored exactly by `unfence-legacy`. The composition is exact only
+for an existing validator enforced as strict / error, which is what the fence needs: with `moderate` or `warn`, or
+when a document already violates the existing rule, strict enforcement would newly refuse writes the existing
+setting allows, so `fence-legacy` refuses and changes nothing. `release` is blocked only by the fence, not by a
+restored validator. Fenced statuses are matched case-insensitively.
 
 Why a validator: the rollback image knows neither the guard nor the stamp, and every document state it refuses
 somewhere it claims elsewhere (or it queues statuses it does not know). A validator is enforced by the server on every
