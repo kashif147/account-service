@@ -152,7 +152,21 @@ run; integrity failures, transactions unavailable, an unresolved commit or any o
 (failed + marker + reconciliation; c2 adds guarded resume), never counted as failed rows. An uncertain commit
 is resolved by the posting key. Counts come from the posting state; `processed` only when posted + rejected =
 payments and the batch reconciles with the ledger (`checkBatchPostingIntegrity`, also run before posting).
-Payment ids must be present and distinct, else failed before posting (no reconciliation). A batch with
+Payment ids must be present and distinct. Validation-failed (owner 2026-12-29,
+`services/batch.validation.service.js`): a batch refused BEFORE posting starts (ids invalid, or no payments
+reaching the job) gets status `validation_failed` (`validationFailedAt`, `validationFailureCode`, reason in
+`processingFailureReason`), never the permanent `processingFailedAt` marker or `requiresReconciliation`, and
+only after `findPostedTraces` positively finds nothing (no posting state, no `batch-v2-{id}-` GL entry, no
+old-protocol GL entry carrying its reference, posting never started; a read failure or a finding stops it as
+an integrity failure instead). Its `batch.process.completed.v1` keeps `status: "failed"` (notification-service
+treats anything else as completed) with `batchStatus: "validation_failed"` and the code. It is never returned
+to pending automatically: `POST /batch-details/reset-validation/:id {reason}` (CRM + `accounts.journals:create`
++ finance write) re-runs those checks on primary reads with the ledger gate ready and resets it to `pending`
+(`postingProtocol` cleared, `validationResets[]` history) in one compare-and-set; gate not ready or a check
+unreadable -> 503, nothing changed; traces found -> frozen (failed + marker + reconciliation), 409
+`BATCH_INTEGRITY_FAILURE`. The queue endpoint refuses it (409 `BATCH_VALIDATION_FAILED`) and now queues only a
+pending batch (409 `BATCH_NOT_PENDING` for any status it does not know). Matrix:
+`src/tests/batchValidationFailed.test.mjs`. A batch with
 old-protocol ledger entries carrying its reference (random `batch-` docNo; the GL stores no batch id) is not
 continued; the legacy `processing` status is never claimed. `BATCH_PROCESS_LEASE_MS` must stay above the
 server's transaction lifetime limit (60 s): a dead worker's open transaction holds the batch document until

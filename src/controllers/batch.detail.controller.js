@@ -16,6 +16,8 @@ import * as batchPaymentProcess from "../services/batch.payment.process.service.
 import { enrichBatchDetailWithMembershipStatus } from "../services/batch.membershipStatus.service.js";
 import logger from "../config/logger.js";
 import { publisher } from "../rabbitMQ/index.js";
+import { ensureLedgerIntegrity } from "../services/ledgerIntegrityGate.service.js";
+import { BATCH_VALIDATION_FAILED, findPostedTraces } from "../services/batch.validation.service.js";
 import IdempotencyRecord, {
   ensureIdempotencyIndexes,
   isIdempotencyStoreReady,
@@ -1527,6 +1529,129 @@ function failedProcessingRefusal(batch) {
   };
 }
 
+export function isValidationFailed(batch) {
+  return String(batch?.batchStatus ?? "").trim().toLowerCase() === BATCH_VALIDATION_FAILED;
+}
+
+function validationFailedRefusal(batch) {
+  return {
+    success: false,
+    code: "BATCH_VALIDATION_FAILED",
+    batchStatus: batch.batchStatus,
+    validationFailureCode: batch.validationFailureCode ?? null,
+    reason: batch.processingFailureReason ?? null,
+    message:
+      "This batch failed validation before any payment was posted, so nothing reached the ledger. It cannot be processed as it is: finance can reset it to pending to correct or delete it.",
+  };
+}
+
+/**
+ * POST /batch-details/reset-validation/:batchDetailId  { reason }
+ * Finance resets a validation-failed batch to pending, only once nothing posted is positively
+ * established (batch.validation.service.js). Fail closed: the ledger gate must be ready and every
+ * check must be read; a read failure changes nothing (503), a contradiction freezes the batch for
+ * reconciliation (409 BATCH_INTEGRITY_FAILURE). One compare-and-set on the state the checks read.
+ */
+export async function resetBatchValidation(req, res) {
+  try {
+    const { batchDetailId } = req.params;
+    const tenantId = trustedTenantId(req);
+    if (!tenantId) return rejectMissingTenant(res);
+    if (!mongoose.Types.ObjectId.isValid(String(batchDetailId))) {
+      return res.status(404).json({ success: false, message: "Batch detail not found" });
+    }
+    const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "";
+    if (reason.length < 3 || reason.length > 500) {
+      return res.status(400).json({ success: false, code: "RESET_REASON_REQUIRED", message: "A reason (3-500 characters) is required to reset a batch." });
+    }
+    if (!(await ensureLedgerIntegrity())) {
+      return res.status(503).json({ success: false, code: "LEDGER_INTEGRITY_UNCONFIRMED", message: "The ledger's integrity checks are not confirmed yet, so whether anything was posted cannot be established. Nothing was changed; try again later." });
+    }
+    const batch = await BatchDetail.findOne({ _id: batchDetailId, tenantId, isDeleted: false })
+      .select("_id tenantId referenceNumber batchStatus validationFailedAt validationFailureCode processingFailureReason processingFailedAt postingStartedAt postingRefs")
+      .read("primary")
+      .lean();
+    if (!batch) return res.status(404).json({ success: false, message: "Batch detail not found" });
+    if (isFailedProcessing(batch)) return res.status(409).json(failedProcessingRefusal(batch));
+    if (!isValidationFailed(batch)) {
+      return res.status(409).json({ success: false, code: "BATCH_NOT_VALIDATION_FAILED", batchStatus: batch.batchStatus, message: "Only a batch that failed validation before posting can be reset. Nothing was changed." });
+    }
+
+    let traces;
+    try {
+      traces = await findPostedTraces(tenantId, batch);
+    } catch (err) {
+      logger.error({ batchDetailId, error: err?.message }, "[resetBatchValidation] posted-trace check failed; nothing changed");
+      return res.status(503).json({ success: false, code: "BATCH_RESET_UNCERTAIN", message: "Whether anything of this batch was posted could not be established. Nothing was changed; try again later." });
+    }
+    if (traces.length) {
+      const now = new Date();
+      const frozen = await BatchDetail.updateOne(
+        { _id: batch._id, tenantId, isDeleted: false, batchStatus: batch.batchStatus, processingFailedAt: null },
+        {
+          $set: {
+            batchStatus: "failed",
+            processingFailedAt: now,
+            requiresReconciliation: true,
+            processingFailureReason: `BATCH_INTEGRITY_FAILURE: validation-failed batch shows posted traces (${traces.join(", ")})`,
+          },
+        }
+      );
+      logger.error({ alert: "BATCH_INTEGRITY_FAILURE", batchDetailId, tenantId, traces, frozen: frozen.matchedCount === 1 }, "[resetBatchValidation] posted traces on a validation-failed batch; frozen for reconciliation");
+      return res.status(409).json({ success: false, code: "BATCH_INTEGRITY_FAILURE", findings: traces, message: "This batch shows ledger activity although it failed validation before posting. It is frozen for finance reconciliation and was not reset." });
+    }
+
+    const userId = req.user?.userId || req.user?.id || req.user?.sub || null;
+    const now = new Date();
+    const reset = await BatchDetail.updateOne(
+      {
+        _id: batch._id,
+        tenantId,
+        isDeleted: false,
+        batchStatus: batch.batchStatus,
+        validationFailedAt: batch.validationFailedAt ?? null,
+        postingStartedAt: null,
+        processingFailedAt: null,
+        "postingRefs.0": { $exists: false },
+      },
+      {
+        $set: {
+          batchStatus: "pending",
+          postingProtocol: null,
+          validationFailedAt: null,
+          validationFailureCode: null,
+          processingFailureReason: null,
+          processingClaimId: null,
+          processingStartedAt: null,
+          processingCompletedAt: null,
+          queuedAt: null,
+          totalTransactions: 0,
+          processedTransactions: 0,
+          failedTransactions: 0,
+        },
+        $push: {
+          validationResets: {
+            at: now,
+            by: userId,
+            reason,
+            code: batch.validationFailureCode ?? null,
+            failureReason: batch.processingFailureReason ?? null,
+            failedAt: batch.validationFailedAt ?? null,
+          },
+        },
+      }
+    );
+    if (reset.matchedCount !== 1) {
+      return res.status(409).json({ success: false, code: "BATCH_CHANGED", message: "The batch changed while it was being checked. Nothing was changed; reload it." });
+    }
+    logger.info({ batchDetailId, tenantId, by: userId, code: batch.validationFailureCode }, "[resetBatchValidation] validation-failed batch reset to pending");
+    return res.status(200).json({ success: true, data: { batchDetailId: String(batch._id), batchStatus: "pending" }, message: "Batch reset to pending. Nothing of it had been posted." });
+  } catch (error) {
+    logger.error({ error: error?.message }, "[resetBatchValidation] failed");
+    return res.status(500).json({ success: false, message: "Failed to reset the batch" });
+  }
+}
+
 export async function processBatchDetail(req, res) {
   try {
     if (req.user?.userType !== "CRM") {
@@ -1576,6 +1701,18 @@ export async function processBatchDetail(req, res) {
     // are (nothing reversed, deleted or corrected); finance reviews the batch's ledger entries.
     if (isFailedProcessing(batch)) {
       return res.status(409).json(failedProcessingRefusal(batch));
+    }
+    if (isValidationFailed(batch)) {
+      return res.status(409).json(validationFailedRefusal(batch));
+    }
+    // only a pending batch is queued (fail closed: a status this code does not know is never queued)
+    if (!isPendingBatchStatus(batch.batchStatus)) {
+      return res.status(409).json({
+        success: false,
+        code: "BATCH_NOT_PENDING",
+        batchStatus: batch.batchStatus,
+        message: "Only a pending batch can be processed. Nothing was changed.",
+      });
     }
 
     const batchPayments = Array.isArray(batch.batchPayments)

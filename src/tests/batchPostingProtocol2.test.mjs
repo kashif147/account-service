@@ -152,7 +152,7 @@ test("a run whose claim was revoked before it started posts nothing (fence), cou
   assert.equal((await postingsOf(b)).length, 0);
 });
 
-test("payment ids missing or repeated: refused before posting, batch failed, nothing posted, no reconciliation needed", async () => {
+test("payment ids missing or repeated: refused before posting, batch validation_failed (batchValidationFailed.test.mjs), nothing posted, no reconciliation needed", async () => {
   const b = await newBatch({ amounts: [1000, 2000] });
   const dup = b.batchPayments[0]._id;
   await BatchDetail.collection.updateOne({ _id: b._id }, { $set: { "batchPayments.1._id": dup } });
@@ -160,12 +160,12 @@ test("payment ids missing or repeated: refused before posting, batch failed, not
   assert.equal(run.success, false);
   assert.equal(run.code, "BATCH_PAYMENT_IDS_INVALID");
   const after = await reload(b);
-  assert.equal(after.batchStatus, "failed");
-  assert.ok(after.processingFailedAt);
+  assert.equal(after.batchStatus, "validation_failed");
+  assert.equal(after.processingFailedAt, null);
   assert.equal(after.requiresReconciliation, false);
   assert.match(after.processingFailureReason, /repeats the id/);
   assert.equal((await glOf(b)).length, 0);
-  // the failed batch stays blocked: the job never processes it again
+  // the refused batch stays blocked: the job never processes it again
   const again = await runBatchProcessing(String(b._id), TENANT, {});
   assert.equal(again.success, false);
   assert.equal((await glOf(b)).length, 0);

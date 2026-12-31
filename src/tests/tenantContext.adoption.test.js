@@ -273,13 +273,14 @@ test("20 admin: exactly 3 guarded CoA routes; permissions preserved; no tenantId
   assert.equal((ar.match(/\.\.\.ensureAuthenticatedWithTenantContext,/g) || []).length, 3);
   assert.equal((ar.match(/requirePermission\("accounts\.admin"/g) || []).length, 3);
 });
-test("21 batch-details uses router.use(ensureAuthenticated, tenantContextWarn) covering all 10 routes", () => {
+test("21 batch-details uses router.use(ensureAuthenticated, tenantContextWarn) covering all 11 routes", () => {
   const br = read(path.join("routes", "batch.detail.routes.js"));
   assert.match(br, /router\.use\(\s*ensureAuthenticated\s*,\s*tenantContextWarn\s*\)/);
   assert.match(br, /import\s*\{\s*ensureAuthenticated\s*,\s*tenantContextWarn\s*\}/);
   const routes = (br.match(/^router\.(get|post|put|patch|delete)\(/gm) || []).length;
-  // 10 since Option B (2026-12-29) added GET /:batchDetailId/recent-manual-payments
-  assert.equal(routes, 10);
+  // 10 since Option B (2026-12-29) added GET /:batchDetailId/recent-manual-payments; 11 since the
+  // validation-failed reset (POST /reset-validation/:batchDetailId, 2026-12-29)
+  assert.equal(routes, 11);
   assert.equal((br.match(/ensureAuthenticatedWithTenantContext/g) || []).length, 0);
 });
 test("22 reports pilot unchanged (15 guarded)", () => {
