@@ -102,6 +102,25 @@ const BatchDetailSchema = new mongoose.Schema(
     maintenanceLockId: { type: String, default: null },
     // token of the request that queued this batch: an uncertain commit of the queueing is resolved by it
     queueRequestId: { type: String, default: null },
+    // proposal A: audit of a queued batch returned to pending by the maintenance procedure (raw driver only)
+    maintenanceRequeues: {
+      type: [
+        {
+          _id: false,
+          at: Date,
+          by: String,
+          reason: String,
+          lockId: String,
+          fromStatus: String,
+          toStatus: String,
+          priorQueuedAt: Date,
+          priorQueuedBy: String,
+          priorQueueRequestId: String,
+          evidence: String,
+        },
+      ],
+      default: undefined,
+    },
     validationFailedAt: { type: Date, default: null },
     validationFailureCode: { type: String, default: null },
     validationResets: {

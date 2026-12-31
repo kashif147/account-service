@@ -11,17 +11,23 @@
  *                                       (the procedure verified the service is stopped); and no activity in the
  *                                       database (progress inside the lease, imports in progress); then stamps
  *                                       every batch
+ *   requeue-queued --lock-id=<id> --reason=..
+ *                                       (rollback only, proposal A) while locked: every queued batch with no
+ *                                       posting traces (findPostedTraces) is returned to pending, audited in
+ *                                       maintenanceRequeues[]; a batch with traces or an unreadable check stays
+ *                                       queued and is counted (the freeze then refuses). Without --apply: dry run
  *   release --lock-id=<id> --reason=..  unstamps every batch, then -> open (a separate, approved step)
  *
  * Every step other than status needs --apply and --expect-db=<database name> (assertMigrationTarget). A step whose
  * outcome was lost is run again: each is idempotent for its own lock id. Prints counts and states only (no member
  * data). Connects with a plain connection (autoIndex off, never connectDB): it creates no index; the guard
  * document is created by "begin" (or by the service's first guarded entry), in the batchMaintenanceGuards
- * collection. Exit: 0 done, 2 error, 3 refused (nothing changed).
+ * collection. Exit: 0 done, 2 error, 3 refused (nothing changed), 4 incomplete (requeue-queued: some batches stay queued).
  */
 import dotenvFlow from "dotenv-flow";
 import mongoose from "mongoose";
 import { assertMigrationTarget } from "./lib/migrationTargetGuard.js";
+import { requeueQueuedToPending } from "../src/services/batch.rollbackRequeue.service.js";
 import {
   beginDrain,
   databaseActivity,
@@ -41,8 +47,9 @@ const apply = argv.includes("--apply");
 const step = argv.find((a) => !a.startsWith("--")) || "status";
 
 async function main() {
-  if (!["status", "begin", "lock", "release"].includes(step)) throw new Error(`unknown step ${step}`);
-  if (step !== "status" && !apply) throw new Error(`${step} changes state: it needs --apply (and --expect-db)`);
+  if (!["status", "begin", "lock", "requeue-queued", "release"].includes(step)) throw new Error(`unknown step ${step}`);
+  const dryRunnable = step === "requeue-queued";
+  if (step !== "status" && !apply && !dryRunnable) throw new Error(`${step} changes state: it needs --apply (and --expect-db)`);
   const lockId = arg("lock-id");
   if (step !== "status" && !/^[A-Za-z0-9._:-]{8,64}$/.test(lockId)) throw new Error("--lock-id=<8-64 of [A-Za-z0-9._:-]> required");
   const uri = process.env.MONGODB_URI || process.env.MONGO_URI;
@@ -55,11 +62,21 @@ async function main() {
     if (step === "begin") result = await beginDrain({ lockId, by, reason: arg("reason") || null });
     else if (step === "lock") result = await lockAfterDrain({ lockId, by, serviceDownConfirmed: argv.includes("--service-down-confirmed") });
     else if (step === "release") result = await releaseLock({ lockId, by, reason: arg("reason") || null });
+    else if (step === "requeue-queued") {
+      const r = await requeueQueuedToPending({ lockId, by, reason: arg("reason") || null, apply });
+      result = { ...r, ok: r.refused == null, reason: r.refused };
+      if (r.refused == null && apply && r.queued !== r.returned) {
+        result.incomplete = `${r.queued - r.returned} queued batch(es) not returned (traces ${r.tracesFound}, unreadable ${r.unreadable}, changed ${r.changedMeanwhile}, not stamped ${r.notStamped}): they stay queued and the freeze will refuse; finance reviews them`;
+      }
+    }
     const m = await readMaintenanceState();
     const acks = Object.values(m.acks || {}).map((a) => ({ at: a.at, lockId: a.lockId, running: a.running }));
     const out = { database: db, step, result: result || null, state: m.state, lockId: m.lockId, acks, activity: await databaseActivity() };
     console.log(JSON.stringify(out, null, 2));
-    if (result && result.ok !== true) {
+    if (result?.incomplete) {
+      console.error(`[batch-maintenance] INCOMPLETE: ${result.incomplete} (the batches returned are audited)`);
+      process.exitCode = 4;
+    } else if (result && result.ok !== true) {
       console.error(`[batch-maintenance] REFUSED: ${result.reason}; nothing changed`);
       process.exitCode = 3;
     }
