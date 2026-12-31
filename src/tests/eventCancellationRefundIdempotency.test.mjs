@@ -128,6 +128,40 @@ test("P0 Stripe payment: copies at once call Stripe with one idempotency key and
   assert.equal((await Payment.findById(p._id).lean()).status, "refunded");
 });
 
+test("lost effect: a crash after the Refund was recorded and before its ledger entry is completed on redelivery, once; later deliveries change nothing", async () => {
+  const p = await newPayment({ mode: "external" });
+  const crash = new Error("simulated process crash after Refund.create");
+  const base = barrierDeps(1).deps;
+  const crashing = { ...base, Payment: { findOne: (...a) => Payment.findOne(...a), updateOne: async () => { throw crash; } } };
+  const first = await svc.processEventCancellationRefunds(payloadFor(p), crashing);
+  assert.equal(first.results[0].error, "refund_failed");
+  let refunds = await refundsOf(p);
+  assert.equal(refunds.length, 1);
+  assert.equal(refunds[0].glStatus, undefined, "recorded, no ledger entry");
+  assert.equal(await GL.countDocuments({ tenantId: TENANT, docNo: { $regex: /^RFD-EVT-/ } }), 0);
+  // redelivery with the real dependencies: completed under the same docNo
+  const deps = { ...barrierDeps(1).deps, Refund };
+  const second = await svc.processEventCancellationRefunds(payloadFor(p), deps);
+  assert.equal(second.results[0].completedExisting, true, JSON.stringify(second));
+  refunds = await refundsOf(p);
+  assert.equal(refunds.length, 1, "no second Refund");
+  assert.equal(refunds[0].glStatus, "posted");
+  assert.equal(await GL.countDocuments({ tenantId: TENANT, docNo: `RFD-EVT-${refunds[0]._id}` }), 1);
+  assert.equal((await Payment.findById(p._id).lean()).status, "refunded");
+  const third = await svc.processEventCancellationRefunds(payloadFor(p), deps);
+  assert.equal(third.results[0].reason, "already_refunded");
+  assert.equal(await GL.countDocuments({ tenantId: TENANT, docNo: { $regex: /^RFD-EVT-/ } }), 1);
+});
+
+test("a refused ledger posting (gl_failed) is left for finance: a redelivery posts nothing and creates nothing", async () => {
+  const p = await newPayment({ mode: "external" });
+  await Refund.create({ tenantId: TENANT, paymentId: p._id, mode: "external", amount: 5000, currency: "eur", eventCancellationKey: `evtcancel:${p._id}`, glStatus: "gl_failed", metadata: new Map([["reason", "event_cancellation"]]) });
+  const out = await svc.processEventCancellationRefunds(payloadFor(p), { ...barrierDeps(1).deps, Refund });
+  assert.equal(out.results[0].reason, "already_refunded_gl_failed");
+  assert.equal((await refundsOf(p)).length, 1);
+  assert.equal(await GL.countDocuments({ tenantId: TENANT, docNo: { $regex: /^RFD-EVT-/ } }), 0);
+});
+
 test("a Refund created before the key existed (reason only, posted) is still found: a redelivery is a no-op", async () => {
   const p = await newPayment({ mode: "external" });
   await Refund.create({ tenantId: TENANT, paymentId: p._id, mode: "external", amount: 5000, currency: "eur", glStatus: "posted", metadata: new Map([["reason", "event_cancellation"]]) });

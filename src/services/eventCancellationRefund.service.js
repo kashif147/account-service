@@ -48,10 +48,35 @@ function findEventCancellationRefund({ tenantId, paymentId, deps }) {
   }).lean();
 }
 
-/** The payment already has its event-cancellation Refund (a redelivery, or a concurrent copy created it first):
- * nothing more is done for it (no second Refund, no second ledger entry). */
-async function completeExistingRefund({ registrationId, existing }) {
-  return { registrationId, refundId: String(existing._id), skipped: true, reason: "already_refunded" };
+/** Payment status after its refunds (idempotent): only a succeeded / partially refunded payment changes. */
+async function applyPaymentRefundStatus({ tenantId, payment, deps }) {
+  const refunded = await sumAlreadyRefunded({ tenantId, paymentId: payment._id, deps });
+  const status = refunded < (Number(payment.amount) || 0) ? "partially_refunded" : "refunded";
+  await deps.Payment.updateOne(
+    { _id: payment._id, tenantId, status: { $in: ["succeeded", "partially_refunded"] } },
+    { $set: { status, "audit.updatedBy": "system" } },
+  );
+}
+
+/**
+ * The payment already has its event-cancellation Refund (a redelivery, or a concurrent copy created it first).
+ * Ledger entry posted: nothing to do. Never attempted (glStatus unset: a crash between the Refund and its
+ * ledger entry, or the other copy is still posting): complete it under the same docNo, which posts it once.
+ * A posting that was refused (gl_failed) is left for finance, as before (it may have been handled by hand).
+ */
+async function completeExistingRefund({ tenantId, registrationId, existing, deps }) {
+  const refundId = String(existing._id);
+  if (existing.glStatus === "posted") return { registrationId, refundId, skipped: true, reason: "already_refunded" };
+  if (existing.glStatus === "gl_failed") return { registrationId, refundId, skipped: true, reason: "already_refunded_gl_failed" };
+  const payment = await deps.Payment.findOne({ _id: existing.paymentId, tenantId });
+  if (!payment) {
+    deps.logger.error({ tenantId, registrationId, refundId }, "Event cancellation refund: Refund without its Payment - ledger entry not completed");
+    return { registrationId, refundId, skipped: true, reason: "payment_not_found" };
+  }
+  await applyPaymentRefundStatus({ tenantId, payment, deps });
+  const { glPosted, glDocNo } = await postEventCancellationRefundJournal({ refundDoc: existing, payment, tenantId, deps });
+  deps.logger.warn({ tenantId, registrationId, refundId, glPosted }, "Event cancellation refund: existing Refund completed (no second refund)");
+  return { registrationId, refundId, completedExisting: true, glPosted, glDocNo };
 }
 
 /** Creates the Refund with the payment's key; a concurrent copy that created it first is adopted instead. */
@@ -171,7 +196,7 @@ async function refundOneCandidate({ tenantId, eventId, candidate, deps }) {
 
   // Idempotency: a redelivered events.event.cancelled.v1 (or a crash after
   // Stripe refund but before this returns) must never refund the same
-  // payment twice.
+  // payment twice; a Refund already recorded is completed, never repeated.
   const already = await findEventCancellationRefund({ tenantId, paymentId, deps });
   if (already) return completeExistingRefund({ tenantId, registrationId, existing: already, deps });
 
