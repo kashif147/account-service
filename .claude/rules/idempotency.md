@@ -163,9 +163,13 @@ waiting for its retry does not hold the queue. Legacy (protocol 1) and failed ba
 (each crash point now resumes and completes with every payment once).
 SIGTERM / SIGINT run ONE shutdown coordinator (`services/shutdown.coordinator.js`, registered only in
 `bin/account-service.js`): stop accepting, stop schedulers (the running batch stops at its next payment boundary and
-gets a retry; the consumer path claims nothing, `BATCH_SHUTDOWN_DEFERRED`), drain (batch runs, batch write requests,
-DD prepare tick, HTTP requests; `SHUTDOWN_DRAIN_TIMEOUT_MS`, default 5 s: with the image's `npm start` as PID 1
-about 4 s of Docker's 10 s grace period are spent after node exits), relay, broker, database, exit 0 / 1 (timeout).
+gets a retry; the consumer path claims nothing, `BATCH_SHUTDOWN_DEFERRED`), stop consuming (proposal C,
+`rabbitMQ/consumerDrain.js`: every consumer cancelled; a later delivery is nacked with requeue), drain (batch runs,
+batch write requests, DD prepare tick, in-flight message handlers, HTTP requests; `SHUTDOWN_DRAIN_TIMEOUT_MS`, default 5 s: with the image's `npm start` as PID 1
+about 4 s of Docker's 10 s grace period are spent after node exits), pending message retries
+republished at once (during a stop a failed message is nacked with requeue instead of the middleware's timer retry),
+relay, broker, database, exit 0 / 1 (timeout: a handler still running is cut off and its message, unacknowledged,
+is redelivered by the broker; redelivery does not prove it caused no side effect).
 Batch maintenance lock (2026-12-30, `services/batch.maintenance.service.js`, `scripts/batch-maintenance.js`,
 docs/design/BATCH_MAINTENANCE_LOCK.md): a guard document (`batchMaintenanceGuards`, absent = open, unreadable = not
 open) with `begin` (open -> draining), `lock` (needs every acknowledging instance `running: false` or
