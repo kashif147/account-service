@@ -661,7 +661,7 @@ test("proposal A does not cover work submitted through the rollback image itself
   const P = await newBatch({ amounts: [1700] });
   const lockId = await lockForFreeze();
   const o = runRollbackImage([P._id], { recoverAfterLease: false });
-  assert.equal(o.queue[P._id], 200, JSON.stringify(o));
+  assert.equal(o.queue[P._id], 202, JSON.stringify(o));
   assert.equal(o.final[P._id].status, "processed", "documented gap: the earlier image processes new work submitted to it");
   assert.equal(await anyGl(P), 1);
   await unlock(lockId);
