@@ -218,10 +218,19 @@ export async function stampAll(lockId) {
 
 /** Release (a separate, approved step): unstamp first, then -> open. Idempotent; a crash between the two
  * leaves the guard closed (nothing proceeds) and the step is run again. */
-export async function releaseLock({ lockId, by, reason }) {
+export async function releaseLock({ lockId, by, reason, findingsReviewedBy = null, findingsDigest = null }) {
   const m = await readMaintenanceState();
   if (m.state === "open") return { ok: true, state: "open", unstamped: 0, alreadyOpen: true };
   if (m.lockId !== lockId) return { ok: false, reason: `guard is held by lock ${m.lockId}, not ${lockId}` };
+  // proposal B: a locked guard is released only after a recorded, passing (or reviewed) financial reconciliation.
+  // A drain that never reached "locked" stamped and froze nothing: it can be abandoned without one.
+  let review = null;
+  if (m.state === "locked") {
+    const { releaseReconciliationGate } = await import("./batch.releaseReconciliation.service.js");
+    const gate = await releaseReconciliationGate({ lockId, findingsReviewedBy, findingsDigest });
+    if (!gate.ok) return { ok: false, reason: gate.reason };
+    review = gate.reviewed || null;
+  }
   // a legacy fence (collection validator) must be removed first: unstamping would violate it
   const [info] = await mongoose.connection.db.listCollections({ name: BatchDetail.collection.collectionName }).toArray();
   if (info?.options?.validator && Object.keys(info.options.validator).length) {
@@ -233,7 +242,7 @@ export async function releaseLock({ lockId, by, reason }) {
     {
       $set: { state: "open", lockId: null, since: new Date(), by: by || null, reason: reason || null, acks: {} },
       $inc: { version: 1 },
-      $push: { history: transitionEntry(m.state, "open", lockId, by, reason) },
+      $push: { history: { ...transitionEntry(m.state, "open", lockId, by, reason), ...(review ? { findingsReviewedBy: review.by, findingsDigest: review.digest } : {}) } },
     },
     { writeConcern: { w: "majority" } }
   );

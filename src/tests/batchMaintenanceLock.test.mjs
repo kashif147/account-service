@@ -113,10 +113,20 @@ const queue = (b) => call(ctl.processBatchDetail, { params: { batchDetailId: Str
 
 let lockSeq = 0;
 const nextLock = () => `lock-test-${++lockSeq}`;
+// proposal B: a locked guard is released after a recorded reconciliation (its findings, if any, reviewed by digest)
+const { reconcileBeforeRelease } = await import("../services/batch.releaseReconciliation.service.js");
+async function releaseReconciled(lockId) {
+  const m = await maint.readMaintenanceState();
+  if (m.state === "locked") {
+    const r = await reconcileBeforeRelease({ lockId, by: "test", apply: true });
+    return maint.releaseLock({ lockId, by: "test", findingsReviewedBy: "test", findingsDigest: r.digest });
+  }
+  return maint.releaseLock({ lockId, by: "test" });
+}
 async function openAgain() {
   const m = await maint.readMaintenanceState();
   if (!m.open) {
-    if (m.lockId) await maint.releaseLock({ lockId: m.lockId, by: "test" });
+    if (m.lockId) await releaseReconciled(m.lockId);
     else await BatchMaintenanceGuard.collection.updateOne({ _id: MAINTENANCE_GUARD_ID }, { $set: { state: "open", lockId: null } });
   }
 }
@@ -314,7 +324,7 @@ test("workers: while draining the cron classifies and claims nothing (queued, du
   assert.equal((await raw(queued)).batchStatus, "queued");
   assert.equal(await glOf(queued), 0);
   // after the release the same workers proceed (control)
-  await maint.releaseLock({ lockId, by: "test" });
+  await releaseReconciled(lockId);
   const run = await job.runBatchProcessing(String(queued._id), TENANT, {});
   assert.equal(run.success, true, JSON.stringify(run));
   await assertStatesMatchLedger(queued, 3);
@@ -366,7 +376,7 @@ test("drain: a running batch stops at its next payment boundary (no transaction 
   assert.equal((await raw(b)).recoveryState, "pending");
   await assertStatesMatchLedger(b, 2);
   // release: the retry runs and completes the batch with every payment exactly once
-  await maint.releaseLock({ lockId, by: "test" });
+  await releaseReconciled(lockId);
   await makeDue(b);
   await cron.tick();
   assert.equal((await raw(b)).batchStatus, "processed");
@@ -459,7 +469,7 @@ test("a handler reached past the route check (no wrapper) on a stamped batch ans
     assert.equal(out.body.code, "BATCH_MAINTENANCE", name);
   }
   assert.deepEqual(await BatchDetail.collection.find({}).sort({ _id: 1 }).toArray(), before, "no batch changed, none created");
-  await maint.releaseLock({ lockId, by: "test" });
+  await releaseReconciled(lockId);
 });
 
 test("acknowledgement: a write request counts as running from before its guard read, so a request that read open just before the drain began is never missed", async () => {
@@ -508,6 +518,55 @@ test("guard creation race: concurrent first-ever entries all succeed (the one wh
   assert.equal((await guard()).entrySeq, 8);
 });
 
+test("proposal B: a locked guard is released only after a recorded reconciliation; findings in the lock's window block it until reviewed by their exact digest; a later guard change needs a new one; refused while fenced", async () => {
+  const { fenceLegacy, unfenceLegacy } = await import("../services/batch.legacyFence.service.js");
+  await openAgain();
+  const P = await newBatch({ status: "pending" });
+  const lockId = nextLock();
+  await maint.beginDrain({ lockId, by: "test" });
+  assert.equal((await maint.lockAfterDrain({ lockId, by: "test", serviceDownConfirmed: true })).ok, true);
+  await sleep(20); // the window starts at the lock
+
+  // no reconciliation recorded: refused
+  let r = await maint.releaseLock({ lockId, by: "test" });
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /no release reconciliation recorded/);
+  // a dry run records nothing
+  const dry = await reconcileBeforeRelease({ lockId, by: "test" });
+  assert.equal(dry.ok, true, JSON.stringify(dry));
+  assert.equal((await maint.releaseLock({ lockId, by: "test" })).ok, false);
+  // passing and recorded
+  const pass = await reconcileBeforeRelease({ lockId, by: "test", apply: true });
+  assert.equal(pass.ok, true);
+  // a guard change after it (fence on and off): stale, refused until reconciled again
+  assert.equal((await fenceLegacy({ lockId, by: "test", apply: true })).ok, true);
+  assert.match((await reconcileBeforeRelease({ lockId, by: "test", apply: true })).refused, /validator/, "refused while fenced");
+  assert.equal((await unfenceLegacy({ lockId, by: "test", apply: true })).ok, true);
+  r = await maint.releaseLock({ lockId, by: "test" });
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /changed after the reconciliation/);
+
+  // work by something that ignored the lock: a batch created unstamped and a batch ledger entry in the window
+  await BatchDetail.collection.insertOne({ tenantId: TENANT, type: BATCH_TYPE, referenceNumber: "ML-LEGACY-NEW", batchStatus: "pending", isDeleted: false, batchPayments: [], createdAt: new Date(), updatedAt: new Date() });
+  await GL.collection.insertOne({ tenantId: TENANT, docNo: `batch-legacy-${Date.now()}`, docType: "Receipt", memo: "fictional", entries: [], createdAt: new Date(), updatedAt: new Date() });
+  const fail = await reconcileBeforeRelease({ lockId, by: "test", apply: true });
+  assert.equal(fail.ok, false);
+  assert.equal(fail.findings.createdSince, 1);
+  assert.equal(fail.findings.notStamped, 1);
+  assert.equal(fail.findings.batchLedgerSince, 1);
+  r = await maint.releaseLock({ lockId, by: "test" });
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /finance reviewed/);
+  assert.equal((await maint.releaseLock({ lockId, by: "test", findingsReviewedBy: "fictional-finance", findingsDigest: "0000000000000000" })).ok, false, "a review of other findings does not count");
+  assert.equal((await BatchDetail.collection.findOne({ _id: P._id })).maintenanceLockId, lockId, "nothing released");
+  r = await maint.releaseLock({ lockId, by: "test", findingsReviewedBy: "fictional-finance", findingsDigest: fail.digest });
+  assert.equal(r.ok, true);
+  const last = (await guard()).history.at(-1);
+  assert.equal(last.to, "open");
+  assert.equal(last.findingsReviewedBy, "fictional-finance");
+  assert.equal(last.findingsDigest, fail.digest);
+});
+
 test("restart: a freshly started process respects the lock held in the database (its cron claims nothing), and processes the batch once the lock is released", async () => {
   const q = await newBatch();
   const lockId = nextLock();
@@ -518,7 +577,7 @@ test("restart: a freshly started process respects the lock held in the database 
   assert.equal(out1.code, 0, out1.err);
   assert.deepEqual(out1.json, { ticked: true, state: "locked" });
   assert.deepEqual(await raw(q), before, "unchanged by the restarted process");
-  await maint.releaseLock({ lockId, by: "test" });
+  await releaseReconciled(lockId);
   const out2 = await runTickChild();
   assert.equal(out2.code, 0, out2.err);
   assert.equal((await raw(q)).batchStatus, "processed");
@@ -571,11 +630,12 @@ test("transitions: concurrent begins (one wins), re-runs after a crash at each s
   r = await maint.releaseLock({ lockId: "lock-other", by: "t" });
   assert.equal(r.ok, false);
   assert.equal(await BatchDetail.collection.countDocuments({ maintenanceLockId: winner }), 4);
-  // crash between unstamp and open: closed, entries refused
+  // crash between unstamp and open (the release had passed its reconciliation): closed, entries refused
+  const rec = await reconcileBeforeRelease({ lockId: winner, by: "t", apply: true });
   await BatchDetail.collection.updateMany({ maintenanceLockId: winner }, { $set: { maintenanceLockId: null } });
   assert.equal((await maint.readMaintenanceState()).open, false);
   assert.equal((await create("ML-HALFRELEASE", "key-halfrel-00001")).status, 503);
-  r = await maint.releaseLock({ lockId: winner, by: "t" });
+  r = await maint.releaseLock({ lockId: winner, by: "t", findingsReviewedBy: "t", findingsDigest: rec.digest });
   assert.equal(r.ok, true);
   assert.equal((await guard()).state, "open");
   // concurrent releases: both ok, one transition recorded

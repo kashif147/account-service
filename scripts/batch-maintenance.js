@@ -22,20 +22,27 @@
  *                                       refused while a batch violates it or another validator exists. Dry run
  *                                       without --apply
  *   unfence-legacy --lock-id=<id>       removes that validator (only this lock's), restoring the options before it
+ *   reconcile --lock-id=<id>            (proposal B) read only, then records its counts on the guard (--apply):
+ *                                       batch creation / processing / ledger entries / posting states in the lock's
+ *                                       window, unstamped batches, traces on requeued batches, integrity of
+ *                                       protocol-2 batches (src/services/batch.releaseReconciliation.service.js)
  *   release --lock-id=<id> --reason=..  unstamps every batch, then -> open (a separate, approved step); refused
- *                                       while a fence is installed
+ *                                       while a fence is installed, and (locked) without a passing reconciliation
+ *                                       newer than every other guard change; a failing one only with
+ *                                       --findings-reviewed-by=<who> --findings-digest=<its digest>
  *
  * Every step other than status needs --apply and --expect-db=<database name> (assertMigrationTarget). A step whose
  * outcome was lost is run again: each is idempotent for its own lock id. Prints counts and states only (no member
  * data). Connects with a plain connection (autoIndex off, never connectDB): it creates no index; the guard
  * document is created by "begin" (or by the service's first guarded entry), in the batchMaintenanceGuards
- * collection. Exit: 0 done, 2 error, 3 refused (nothing changed), 4 incomplete (requeue-queued: some batches stay queued).
+ * collection. Exit: 0 done, 2 error, 3 refused (nothing changed), 4 incomplete (requeue-queued: some batches stay queued; reconcile: findings recorded).
  */
 import dotenvFlow from "dotenv-flow";
 import mongoose from "mongoose";
 import { assertMigrationTarget } from "./lib/migrationTargetGuard.js";
 import { requeueQueuedToPending } from "../src/services/batch.rollbackRequeue.service.js";
 import { fenceLegacy, legacyFenceStatus, unfenceLegacy } from "../src/services/batch.legacyFence.service.js";
+import { reconcileBeforeRelease } from "../src/services/batch.releaseReconciliation.service.js";
 import {
   beginDrain,
   databaseActivity,
@@ -55,8 +62,8 @@ const apply = argv.includes("--apply");
 const step = argv.find((a) => !a.startsWith("--")) || "status";
 
 async function main() {
-  if (!["status", "begin", "lock", "requeue-queued", "fence-legacy", "unfence-legacy", "release"].includes(step)) throw new Error(`unknown step ${step}`);
-  const dryRunnable = ["requeue-queued", "fence-legacy", "unfence-legacy"].includes(step);
+  if (!["status", "begin", "lock", "requeue-queued", "fence-legacy", "unfence-legacy", "reconcile", "release"].includes(step)) throw new Error(`unknown step ${step}`);
+  const dryRunnable = ["requeue-queued", "fence-legacy", "unfence-legacy", "reconcile"].includes(step);
   if (step !== "status" && !apply && !dryRunnable) throw new Error(`${step} changes state: it needs --apply (and --expect-db)`);
   const lockId = arg("lock-id");
   if (step !== "status" && !/^[A-Za-z0-9._:-]{8,64}$/.test(lockId)) throw new Error("--lock-id=<8-64 of [A-Za-z0-9._:-]> required");
@@ -69,14 +76,19 @@ async function main() {
     let result;
     if (step === "begin") result = await beginDrain({ lockId, by, reason: arg("reason") || null });
     else if (step === "lock") result = await lockAfterDrain({ lockId, by, serviceDownConfirmed: argv.includes("--service-down-confirmed") });
-    else if (step === "release") result = await releaseLock({ lockId, by, reason: arg("reason") || null });
+    else if (step === "release") result = await releaseLock({ lockId, by, reason: arg("reason") || null, findingsReviewedBy: arg("findings-reviewed-by") || null, findingsDigest: arg("findings-digest") || null });
+    else if (step === "reconcile") {
+      const r = await reconcileBeforeRelease({ lockId, by, apply });
+      result = r.refused ? { ok: false, reason: r.refused } : { ...r, ok: true, passed: r.ok };
+      if (!r.refused && !r.ok) result.incomplete = `the reconciliation found ${JSON.stringify(r.findings)} (digest ${r.digest}); release needs a finance review of exactly these findings`;
+    }
     else if (step === "fence-legacy") result = await fenceLegacy({ lockId, by, apply });
     else if (step === "unfence-legacy") result = await unfenceLegacy({ lockId, by, apply });
     else if (step === "requeue-queued") {
       const r = await requeueQueuedToPending({ lockId, by, reason: arg("reason") || null, apply });
       result = { ...r, ok: r.refused == null, reason: r.refused };
       if (r.refused == null && apply && r.queued !== r.returned) {
-        result.incomplete = `${r.queued - r.returned} queued batch(es) not returned (traces ${r.tracesFound}, unreadable ${r.unreadable}, changed ${r.changedMeanwhile}, not stamped ${r.notStamped}): they stay queued and the freeze will refuse; finance reviews them`;
+        result.incomplete = `${r.queued - r.returned} queued batch(es) not returned (traces ${r.tracesFound}, unreadable ${r.unreadable}, changed ${r.changedMeanwhile}, not stamped ${r.notStamped}): they stay queued and the freeze will refuse; finance reviews them (the batches returned are audited)`;
       }
     }
     const m = await readMaintenanceState();
@@ -84,7 +96,7 @@ async function main() {
     const out = { database: db, step, result: result || null, state: m.state, lockId: m.lockId, acks, activity: await databaseActivity(), legacyFence: await legacyFenceStatus() };
     console.log(JSON.stringify(out, null, 2));
     if (result?.incomplete) {
-      console.error(`[batch-maintenance] INCOMPLETE: ${result.incomplete} (the batches returned are audited)`);
+      console.error(`[batch-maintenance] INCOMPLETE: ${result.incomplete}`);
       process.exitCode = 4;
     } else if (result && result.ok !== true) {
       console.error(`[batch-maintenance] REFUSED: ${result.reason}; nothing changed`);

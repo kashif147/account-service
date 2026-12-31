@@ -153,7 +153,13 @@ async function lockForFreeze() {
   }
   return lockId;
 }
-const unlock = async (lockId) => assert.equal((await maint.releaseLock({ lockId, by: "test" })).ok, true);
+const { reconcileBeforeRelease } = await import("../services/batch.releaseReconciliation.service.js");
+// proposal B: release after a recorded reconciliation; the tests' findings are reviewed by digest
+const unlock = async (lockId) => {
+  const r = await reconcileBeforeRelease({ lockId, by: "test", apply: true });
+  assert.equal(r.refused, undefined, JSON.stringify(r));
+  assert.equal((await maint.releaseLock({ lockId, by: "test", findingsReviewedBy: "test", findingsDigest: r.digest })).ok, true);
+};
 const runMaint = (args) => {
   const r = spawnSync(process.execPath, [path.join(repo, "scripts/batch-maintenance.js"), ...args], { cwd: repo, env: freezeEnv(), encoding: "utf8", timeout: 60000 });
   return { status: r.status, out: parseOut(r.stdout || ""), stderr: r.stderr || "" };
