@@ -218,6 +218,15 @@ middleware package is unchanged):
   republished at once by the step `flush-retries` before the broker connection closes;
 - refuses to install (alert `CONSUMER_DRAIN_UNAVAILABLE`) if the middleware's consumer lacks the methods it wraps.
 
+Tested against a real (throwaway) broker with handlers in progress (`scripts/test/consumer-drain-broker.mjs`, 2026-12-31):
+an in-flight handler finishes inside the drain and is acked before the connection closes (no redelivery); a message
+published after `stop-consuming` is not taken by the stopping process; on a drain timeout with the side effect done
+but the ack pending the message is redelivered after the restart: a non-idempotent handler repeats its side effect,
+an idempotent one (as the batch trigger's claim) does not; a retry waiting at the stop is republished by
+`flush-retries` and handled after the restart, while without the drain it is lost; a handler failing during the stop
+is nacked with requeue and handled once after the restart. Which of this service's handlers are idempotent under
+redelivery is listed in the PR.
+
 Disclosed: the retry change is an account-side override of the middleware's behaviour; the same fix in
 rabbitmq-middleware (its own repository, separate approval) would cover every service. The consumer-path mapping of
 `recoveryScheduled` (finding 6.4) is not changed here.
