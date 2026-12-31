@@ -137,6 +137,14 @@ after node has exited. Started with `node` as PID 1 it took 0.2 s. Under Docker'
 leaves about 5.8 s for the sequence, hence the 5 s default. On the VM this must be measured on the exact image and
 container (`scripts/test/shutdown-image-isolated.sh`, separate approval).
 
+**Correction (2026-12-31): the 4 s did not reproduce with the repository's real Dockerfile.** Images built with the
+real `Dockerfile` (pinned `node:22-alpine@sha256:fe4f6d74...`, node 22.23.4 / npm 10.9.9, `apk add`, `npm install`
+in the image) stopped in 0 s (whole seconds) with `npm start` as PID 1, twice, and with `node` as PID 1; every
+coordinator step ran, exit 0, broker connections closed cleanly. The 4 s came from the simulation image (unpinned
+`node:22-alpine`, node 22.23.1 / npm 10.9.8, `node_modules` copied from the host, no `apk` packages); which of those
+differences causes it is not established. The 5 s drain default stays inside the grace period either way. The
+exact deployed image on the VM is still unmeasured.
+
 **PROPOSAL D (for approval; not implemented):** make the image's command `CMD ["node", "bin/account-service.js"]`
 (node as PID 1; `npm start` is the same command). This is an image change and takes effect only with a separately
 approved deployment. It gives the coordinator nearly the whole grace period. Alternatively, set `stop_grace_period`
@@ -160,7 +168,7 @@ in Compose, which is a container setting and is not to be changed at this stage.
 6. **New collection and fields.** New collection `batchMaintenanceGuards`, which appears at the first guarded entry
    after deployment (D-IDX: declared here; no index). New fields `batchdetails.maintenanceLockId` and
    `queueRequestId` (no index).
-7. **npm as PID 1 uses up about 4 s of the grace period** (measured above; proposal D).
+7. **npm as PID 1 used about 4 s of the grace period in the simulation image only**; with the real Dockerfile 0 s (correction above; proposal D).
 8. **The entry point and grace period are not yet verified in the image.** The container's real entry point
    (`npm start` → `sh` → `node`) and its signal delivery and stop grace period are checked only by the isolated image
    test (prepared, needs approval to run).
