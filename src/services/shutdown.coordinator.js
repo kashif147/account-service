@@ -9,9 +9,9 @@
 //                      guarded retry after the restart) and the consumer path claims nothing new
 //   3. drain           waits until no batch run, no batch write request, no direct-debit prepare tick and no
 //                      HTTP request of this process is running, at most SHUTDOWN_DRAIN_TIMEOUT_MS (default 5 s).
-//                      Budget, measured with the image's CMD ["npm", "start"] (scripts/test/shutdown-image-isolated.sh):
-//                      npm is PID 1 and keeps the container up about 4.1 s after node has exited, so of Docker's
-//                      default 10 s grace period about 5.8 s are left for this sequence; steps 4-6 take < 0.1 s
+//                      Budget (scripts/test/shutdown-image-isolated.sh): with an image built from the repository's
+//                      Dockerfile, `docker stop` took 0 s with npm as PID 1; a simulation image (unpinned base) took
+//                      about 4 s. Either way the 5 s default fits Docker's 10 s grace period; steps 4-6 take < 0.1 s
 //   4. stop-relay      the outbox relay stops (an event not yet published stays pending in the outbox)
 //   5. close-broker    the event system and the direct amqplib connection close
 //   6. close-database  the database connection closes
