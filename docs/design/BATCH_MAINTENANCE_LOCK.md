@@ -1,7 +1,9 @@
 # Batch maintenance lock and single shutdown coordinator
 
-Status: implemented on a review branch (stacked on the guarded-recovery PR). Not deployed. Sections 7-9 and
-proposal D are **proposals for separate approval**: nothing in them is implemented.
+Status: implemented on a review branch (stacked on the guarded-recovery PR). Not deployed. The owner's direction of
+2026-12-31 for proposals A-D (design guidance, not implementation, merge or deployment approval) is prepared as
+separate review PRs stacked on this one: A (section 7), the legacy fence (section 7b), B (section 8), C (section 9),
+D (finding 6.1). Each section describes what its own PR adds; none of it is in effect without that PR.
 
 **Not met by this change (owner requirement, 2026-12-30): "the legacy service cannot receive new processing work
 during rollback".** The rollback image (1dcceb0) does not know the guard or the stamp: under the lock it still claims
