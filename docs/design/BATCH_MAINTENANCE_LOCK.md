@@ -233,7 +233,20 @@ but the ack pending the message is redelivered after the restart: a non-idempote
 an idempotent one (as the batch trigger's claim) does not; a retry waiting at the stop is republished by
 `flush-retries` and handled after the restart, while without the drain it is lost; a handler failing during the stop
 is nacked with requeue and handled once after the restart. Which of this service's handlers are idempotent under
-redelivery is listed in the PR.
+redelivery (code reading, 2026-12-31; pre-existing, recorded, NOT changed here):
+
+| Handler | Redelivery |
+|---|---|
+| every ledger posting of a consumer (membership invoice / pro-rata / claim, category change, batch protocol 2, event refund) | not duplicated: fixed docNo, `postBalancedJournal` returns the existing entry under the unique `{tenantId, docNo}` index |
+| `batch.process.requested.v1` | GL once (claim compare-and-set); its `batch.process.completed.v1` is sent again: "already processed" after completion, or a false "failed" after a mid-run crash for a batch that guarded recovery will resume |
+| `events.event.cancelled.v1` | sequential redelivery skipped (Refund read first); two copies running at once (two instances or a duplicate publish) on the manual (non-Stripe) path can each create a Refund and a ledger entry (read-then-create, docNo from the new Refund id, no unique index behind the read); a crash after the Refund is created skips its ledger entry on redelivery (lost, not duplicated) |
+| `members.subscription.current.updated.v1` | idempotent sequentially; a crash between the invoice and the pro-rata posting loses the pro-rata for good |
+| payment link, provisioning step | outcome events sent again on purpose, same event key |
+| user, product / pricing sync | upserts: idempotent; a stale redelivery can overwrite newer data |
+
+Several of these guards rely on unique indexes that are only declared in schemas (`autoIndex` is off in production);
+only the GL, outbox and batch-posting indexes are confirmed by the ledger gate. Each item is a separate fix for the
+owner to prioritise.
 
 Disclosed: the retry change is an account-side override of the middleware's behaviour; the same fix in
 rabbitmq-middleware (its own repository, separate approval) would cover every service. The consumer-path mapping of
