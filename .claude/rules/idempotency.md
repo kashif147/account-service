@@ -170,7 +170,9 @@ Batch maintenance lock (2026-12-30, `services/batch.maintenance.service.js`, `sc
 docs/design/BATCH_MAINTENANCE_LOCK.md): a guard document (`batchMaintenanceGuards`, absent = open, unreadable = not
 open) with `begin` (open -> draining), `lock` (needs every acknowledging instance `running: false` or
 `--service-down-confirmed`, AND no progress inside the lease / import in progress in the database; stamps every
-batch `maintenanceLockId`) and `release` (unstamp, then open). Creation, queueing and every claim are guarded
+batch `maintenanceLockId`) and `release` (a locked guard only after `reconcile --apply` recorded a reconciliation
+newer than every other guard change: passing, or failing with `--findings-reviewed-by` and the exact
+`--findings-digest`; then unstamp, then open; proposal B, `services/batch.releaseReconciliation.service.js`). Creation, queueing and every claim are guarded
 entries (one transaction whose first write is a conditional upsert of the guard), so none commits after `begin`;
 every BatchDetail write carries `maintenanceLockId: null` in its filter (schema middleware; `bulkWrite` /
 `insertMany` refused; a new batch only inside the guard: tests seed through `helpers/seedBatchDetail.mjs`). Write
