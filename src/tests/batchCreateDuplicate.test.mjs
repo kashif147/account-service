@@ -94,6 +94,7 @@ const { default: GL } = await import("../models/glTransaction.model.js");
 const { default: MaterializedBalance } = await import("../models/materializedBalance.model.js");
 const journal = await import("../controllers/journal.controller.js");
 const { default: OutboxEvent } = await import("../models/outboxEvent.model.js");
+const { default: BatchPaymentPosting } = await import("../models/batchPaymentPosting.model.js");
 // Ledger invariant (permanent posting protection): tenant A's member balances, recomputed from every GL
 // entry, equal the stored materialized balances (zero rows ignored).
 async function assertLedgerMatchesBalances() {
@@ -167,6 +168,8 @@ test.before(async () => {
   await MaterializedBalance.syncIndexes();
   await ensureTenantChartOfAccounts(TA);
 });
+
+const { processBatchViaJob } = await import("./helpers/processBatchViaJob.mjs");
 
 test("connectDB creates the partial unique {tenantId, idempotencyKey} index on batchdetails", { skip }, async () => {
   const idx = await BatchDetail.collection.indexes();
@@ -400,9 +403,10 @@ test("retries and a resumed import, then batch processing: ledger and member bal
   assert.equal(payments, 1, JSON.stringify(b));
   const credit = async () => (await MaterializedBalance.find({ tenantId: TA, memberId: MEMBER, accountCode: "2020" }).lean()).reduce((sum, x) => sum + x.amount, 0);
   const before = await credit();
-  const out = await journal.runProcessBatchPayments(new Date("2026-03-06"), b.batchPayments, "deduction", { tenantId: TA, userId: "staff-1" });
+  const out = await processBatchViaJob(BatchDetail, b._id, TA);
+  assert.equal(out.success, true, JSON.stringify(out));
   assert.equal(out.failed, 0, JSON.stringify(out.errors));
-  const txns = await GL.find({ tenantId: TA, _id: { $in: out.results.map((x) => x.id) } }).lean();
+  const txns = await GL.find({ tenantId: TA, docNo: { $in: out.results.map((x) => x.docNo) } }).lean();
   const lines = txns.flatMap((t) => t.entries);
   const sum = (dc) => lines.filter((l) => l.dc === dc).reduce((acc, l) => acc + l.amount, 0);
   assert.deepEqual([txns.length, sum("D"), sum("C"), (await credit()) - before], [1, 1515, 1515, -1515]);
@@ -533,7 +537,9 @@ test("concurrent creation retries, Manual Payment entries and processing request
   assert.ok(rs.filter((r) => r.kind === "process").every((r) => r.status === 202 || r.status === 409 || r.status === 400), JSON.stringify(rs));
   assert.equal(after.fileImportStatus, "completed");
   // ledger: posting the batch's payments once gives one transaction per payment
-  const out = await journal.runProcessBatchPayments(new Date("2026-03-07"), after.batchPayments, "deduction", { tenantId: TA, userId: "staff-1" });
+  // a process request may already have queued it (202); otherwise the helper queues it
+  const out = await processBatchViaJob(BatchDetail, b._id, TA);
+  assert.equal(out.success, true, JSON.stringify(out));
   assert.equal(out.failed, 0, JSON.stringify(out.errors));
   assert.equal(out.results.length, after.batchPayments.length);
 });
@@ -690,7 +696,8 @@ async function failPartWay(batchId) {
   let thrown = false;
   BatchDetail.updateOne = function (filter, update, ...rest) {
     const set = update?.$set || {};
-    if (!thrown && "processedTransactions" in set && !("batchStatus" in set)) {
+    // protocol 2: every payment is posted (each with its posting state), then the completion write fails
+    if (!thrown && set.batchStatus === "processed") {
       thrown = true;
       throw new Error("simulated database failure after posting began");
     }
@@ -851,6 +858,33 @@ async function batchOf(ref, keyName, manualCount) {
   }
   return r1.id;
 }
+// Every ledger entry of the batch has exactly its posting state (deterministic docNo, same payment) and
+// every posting state its ledger entry: nothing posted without a durable record, nothing recorded unposted.
+async function assertPostingStateMatchesLedger(batchId, ref, expected) {
+  const batch = await BatchDetail.findOne({ _id: batchId, tenantId: TA }).lean();
+  const postings = await BatchPaymentPosting.find({ tenantId: TA, batchDetailId: String(batchId) }).lean();
+  const entries = await GL.find({ tenantId: TA, memo: { $regex: `Ref: ${ref}( |$)` } }).select("docNo").lean();
+  assert.equal(postings.filter((p) => p.state === "posted").length, expected, JSON.stringify(postings));
+  assert.equal(entries.length, expected);
+  const payIds = new Set(batch.batchPayments.map((p) => String(p._id)));
+  for (const p of postings) {
+    assert.equal(p.state, "posted");
+    assert.ok(payIds.has(p.paymentId), "a posting for a payment of this batch");
+    assert.equal(p.docNo, `batch-v2-${batchId}-${p.paymentId}`);
+    assert.equal(p.postingKey, `bp:v2:${batchId}:${p.paymentId}`);
+    assert.ok(p.membershipNumber && p.claimId && p.amount > 0);
+  }
+  assert.deepEqual(new Set(entries.map((e) => e.docNo)), new Set(postings.map((p) => p.docNo)), "ledger entries = posting states");
+}
+// A SIGKILLed client leaves its open transaction (and its write on the batch) on the server until
+// transactionLifetimeLimitSeconds (60 s); the server then aborts it. The test aborts it at once instead.
+async function abortOrphanTransactions() {
+  const admin = mongoose.connection.db.admin();
+  const ops = await admin.command({ currentOp: 1, $all: true, "transaction.parameters.txnNumber": { $exists: true } }).catch(() => ({ inprog: [] }));
+  for (const op of ops.inprog || []) {
+    if (op.lsid?.id) await admin.command({ killSessions: [{ id: op.lsid.id }] }).catch(() => {});
+  }
+}
 function runKilledChild(killAt) {
   const env = { ...process.env, CHILD_DB_URL: localDb, KILL_AT: killAt };
   delete env.NODE_TEST_CONTEXT;
@@ -874,32 +908,34 @@ async function withLease(ms, fn) {
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-for (const [killAt, recorded, posted] of [
-  ["before-posting", 0, 0],
-  // permanent posting protection: the ledger entry, its roll-up and its event are one transaction, so a
-  // crash right after the GL write commits none of them (before: 1 entry posted without its roll-up)
-  ["after-ledger-write", 1, 0],
-  ["during-posting", 2, 1],
-  ["after-posting", 3, 3],
+// Protocol 2 (permanent posting protection): each payment's posting state, ledger entry, balance roll-up and
+// event commit in ONE transaction, so whatever the crash point, every ledger entry of the batch has its
+// posting state (same docNo) and the reverse, and nothing is half-written. [killAt, posted]
+for (const [killAt, posted] of [
+  ["before-posting", 0],
+  // killed right after the GL write, inside the transaction: none of it committed
+  ["after-ledger-write", 0],
+  // the first payment committed; killed while the second was being posted
+  ["during-posting", 1],
+  ["after-posting", 3],
 ]) {
-  test(`restart ${killAt.replace(/-/g, " ")}: classified failed + requires reconciliation, never resumed, every ledger entry's docNo on the batch; the next batch proceeds`, { skip }, async () => {
+  test(`restart ${killAt.replace(/-/g, " ")}: classified failed + requires reconciliation, never resumed, every ledger entry committed with its posting state; the next batch proceeds`, { skip }, async () => {
     await settleOtherBatches();
     const ref = `BR-KILL-${killAt.toUpperCase()}`;
     const id = await batchOf(ref, `kill-${killAt}`, 2); // 3 payments
     assert.equal((await processBatch(id)).status, 202);
     const out = await runKilledChild(killAt);
     assert.equal(out.signal, "SIGKILL", `child should be killed (code ${out.code}): ${out.err}`);
+    await abortOrphanTransactions(); // what the server does to a dead client's open transaction
     const dead = await BatchDetail.findOne({ _id: id, tenantId: TA }).lean();
     assert.equal(dead.batchStatus, "processing_in_progress");
     assert.ok(dead.processingClaimId);
+    assert.equal(dead.postingProtocol, 2);
     assert.equal(await batchGl(ref), posted);
-    assert.equal((dead.postingRefs || []).length, recorded, "written ahead: " + JSON.stringify({ refs: dead.postingRefs, err: out.err.slice(-400) }));
-    // write-ahead: every ledger entry of this batch has its docNo recorded on the batch
-    const entries = await GL.find({ tenantId: TA, memo: { $regex: `Ref: ${ref}( |$)` } }).select("docNo").lean();
-    const recordedDocNos = new Set((dead.postingRefs || []).map((r) => r.docNo));
-    assert.ok(entries.every((e) => recordedDocNos.has(e.docNo)), "a ledger entry without its reference");
+    await assertPostingStateMatchesLedger(id, ref, posted);
     // whatever the crash point: member balances equal the ledger, and each entry has its event queued
     await assertLedgerMatchesBalances();
+    const entries = await GL.find({ tenantId: TA, memo: { $regex: `Ref: ${ref}( |$)` } }).select("docNo").lean();
     assert.equal(await OutboxEvent.countDocuments({ eventKey: { $in: entries.map((e) => `journal.created:${TA}:${e.docNo}`) } }), entries.length);
 
     // an independent batch queued behind the stranded one
@@ -920,10 +956,9 @@ for (const [killAt, recorded, posted] of [
     assert.ok(failed.processingFailedAt && failed.processingInterruptedAt);
     assert.equal(failed.requiresReconciliation, true);
     assert.match(failed.processingFailureReason, killAt === "before-posting" ? /before posting/ : /after posting began/);
-    assert.match(failed.processingFailureReason, new RegExp(`${recorded} payment\\(s\\) recorded before posting, ${posted} of them found in the ledger`));
-    assert.equal((failed.postingRefs || []).length, recorded);
-    for (const r of failed.postingRefs || []) assert.ok(r.docNo && r.membershipNumber && r.claimId);
+    assert.match(failed.processingFailureReason, new RegExp(`Protocol 2: ${posted} payment\\(s\\) posted, each committed with its posting state`));
     assert.equal(await batchGl(ref), posted, "never resumed");
+    await assertPostingStateMatchesLedger(id, ref, posted);
     assert.equal((await BatchDetail.findOne({ _id: nextId, tenantId: TA }).lean()).batchStatus, "processed");
     assert.equal(await batchGl(nextRef), 1);
 
@@ -951,6 +986,11 @@ test("a worker that keeps posting is never classified, however long ago its batc
   GL.create = async (...a) => {
     if (!held.has(docNoOf(a))) {
       held.add(docNoOf(a));
+      if (held.size === 1) {
+        // the batch "started an hour ago": written in the worker's own transaction (protocol 2 holds the
+        // batch document in that transaction, so a write from outside would wait for it)
+        await BatchDetail.updateOne({ _id: id, tenantId: TA }, { $set: { processingStartedAt: new Date(Date.now() - 3600 * 1000) } }, { session: a[1]?.session });
+      }
       await new Promise((release) => {
         releases.push(release);
         arrivals.shift()?.();
@@ -965,10 +1005,8 @@ test("a worker that keeps posting is never classified, however long ago its batc
     const run = cronTick();
     for (let k = 0; k < 4; k += 1) {
       await next;
-      if (k === 0) {
-        await BatchDetail.updateOne({ _id: id, tenantId: TA }, { $set: { processingStartedAt: new Date(Date.now() - 3600 * 1000) } });
-      }
       const b = await BatchDetail.findOne({ _id: id, tenantId: TA }).lean();
+      if (k > 0) assert.ok(Date.now() - new Date(b.processingStartedAt).getTime() > 3000 * 1000, "it started an hour ago");
       // just within the lease of its last progress (an hour after it started)
       const justWithin = new Date(new Date(b.processingProgressAt).getTime() + leaseMs - 1);
       assert.deepEqual(await recoverInterruptedBatches({ now: justWithin, leaseMs }), [], `payment ${k + 1}`);
@@ -982,11 +1020,12 @@ test("a worker that keeps posting is never classified, however long ago its batc
   const b = await BatchDetail.findOne({ _id: id, tenantId: TA }).lean();
   assert.equal(b.batchStatus, "processed");
   assert.equal(await batchGl(ref), 4);
-  assert.equal(b.postingRefs.length, 4);
+  await assertPostingStateMatchesLedger(id, ref, 4);
+  assert.equal(b.processedTransactions, 4);
   assert.equal(b.requiresReconciliation, false);
 });
 
-test("a journal event that fails to publish after the ledger write: the payment's reference is already on the batch, and the worker still makes progress", { skip }, async () => {
+test("a journal event that fails to publish after the ledger write: each payment committed with its posting state, and the worker still makes progress", { skip }, async () => {
   await settleOtherBatches();
   const { publisher } = await import("../rabbitMQ/index.js");
   const ref = "BR-PUBFAIL";
@@ -1004,7 +1043,7 @@ test("a journal event that fails to publish after the ledger write: the payment'
   const b = await BatchDetail.findOne({ _id: id, tenantId: TA }).lean();
   const entries = await GL.find({ tenantId: TA, memo: { $regex: `Ref: ${ref}( |$)` } }).select("docNo").lean();
   assert.equal(entries.length, 3, "the ledger entries were written");
-  assert.deepEqual(new Set(entries.map((e) => e.docNo)), new Set(b.postingRefs.map((r) => r.docNo)), "each one's docNo is on the batch");
+  await assertPostingStateMatchesLedger(id, ref, 3);
   // permanent posting protection: the journal event is queued in the outbox with the entry (same
   // transaction), so a broker failure no longer fails the payment (before: 3 reported failed although
   // their entries existed); the events stay PENDING until the broker is back
@@ -1016,7 +1055,7 @@ test("a journal event that fails to publish after the ledger write: the payment'
   await assertLedgerMatchesBalances();
 });
 
-test("a hung worker is classified; when it wakes it posts at most the payment in flight, recorded, and cannot overwrite the outcome", { skip }, async () => {
+test("a hung worker is classified; when it wakes it posts nothing more (its open transaction was aborted) and cannot overwrite the outcome", { skip }, async () => {
   await settleOtherBatches();
   const ref = "BR-HUNG";
   const id = await batchOf(ref, "hung", 2); // 3 payments
@@ -1048,6 +1087,9 @@ test("a hung worker is classified; when it wakes it posts at most the payment in
     assert.equal(await batchGl(ref), 1);
     const nextId = await batchOf(nextRef, "after-hung", 0);
     assert.equal((await processBatch(nextId)).status, 202);
+    // protocol 2: the hung payment's transaction holds the batch document. The server aborts a transaction
+    // after transactionLifetimeLimitSeconds (60 s, well inside the 5-min lease); the test does it at once.
+    await abortOrphanTransactions();
     await withLease(30, async () => {
       await sleep(60);
       // the same service's next tick: classifies the hung batch, then runs the next one
@@ -1056,7 +1098,7 @@ test("a hung worker is classified; when it wakes it posts at most the payment in
     const failed = await BatchDetail.findOne({ _id: id, tenantId: TA }).lean();
     assert.equal(failed.batchStatus, "failed");
     assert.equal(failed.requiresReconciliation, true);
-    assert.match(failed.processingFailureReason, /2 payment\(s\) recorded before posting, 1 of them found in the ledger/);
+    assert.match(failed.processingFailureReason, /Protocol 2: 1 payment\(s\) posted, each committed with its posting state/);
     assert.equal((await BatchDetail.findOne({ _id: nextId, tenantId: TA }).lean()).batchStatus, "processed", "the queue was not blocked");
     assert.equal(await batchGl(nextRef), 1);
     // the hung worker wakes
@@ -1067,8 +1109,8 @@ test("a hung worker is classified; when it wakes it posts at most the payment in
   }
   const after = await BatchDetail.findOne({ _id: id, tenantId: TA }).lean();
   assert.equal(after.batchStatus, "failed", "the late worker did not overwrite the classification");
-  assert.equal(await batchGl(ref), 2, "only the payment in flight posted; the third never did");
-  assert.equal(after.postingRefs.length, 2, "the third was never recorded either: the worker stopped before it");
+  assert.equal(await batchGl(ref), 1, "the payment in flight did not post (its transaction was aborted, and the retry found the claim gone); the third never did");
+  await assertPostingStateMatchesLedger(id, ref, 1);
   assert.equal(after.processedTransactions, 0, "progress counters were not overwritten");
 });
 

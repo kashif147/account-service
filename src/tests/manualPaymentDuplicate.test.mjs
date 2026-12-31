@@ -146,6 +146,8 @@ const entries = async (batch, tenantId = TA) =>
   (await BatchDetail.findOne({ _id: batch.id, tenantId }).lean()).batchPayments;
 const key = (n) => `test-key-${n}-0000-0000`;
 
+const { processBatchViaJob } = await import("./helpers/processBatchViaJob.mjs");
+
 test.before(async () => {
   if (skip) return;
   for (let i = 0; i < 50; i += 1) {
@@ -405,9 +407,10 @@ test("retried submission, then batch processing: ledger and member balance poste
   assert.equal(e.length, 1);
   const credit = async () => (await MaterializedBalance.find({ tenantId: TA, memberId: MEMBER, accountCode: "2020" }).lean()).reduce((s, x) => s + x.amount, 0);
   const before = await credit();
-  const out = await journal.runProcessBatchPayments(new Date("2026-03-02"), e, "deduction", { tenantId: TA, userId: "staff-1" });
+  const out = await processBatchViaJob(BatchDetail, b.id, TA);
+  assert.equal(out.success, true, JSON.stringify(out));
   assert.equal(out.failed, 0, JSON.stringify(out.errors));
-  const txns = await GL.find({ tenantId: TA, _id: { $in: out.results.map((x) => x.id) } }).lean();
+  const txns = await GL.find({ tenantId: TA, docNo: { $in: out.results.map((x) => x.docNo) } }).lean();
   const lines = txns.flatMap((t) => t.entries);
   const sum = (dc) => lines.filter((l) => l.dc === dc).reduce((s, l) => s + l.amount, 0);
   assert.deepEqual([txns.length, sum("D"), sum("C"), (await credit()) - before], [1, 1515, 1515, -1515]);

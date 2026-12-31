@@ -1,6 +1,6 @@
 // Manual Payment Entry amount path (P0 fix, 2026-12-28): the amount a CRM user types, through
 // POST /batch-details/add-profile/:id (addPaymentToBatch), the stored batch payment and
-// runProcessBatchPayments, to the GL journal and the member's materialized balance, against a REAL
+// the batch job (runBatchProcessing, protocol 2), to the GL journal and the member's materialized balance, against a REAL
 // throwaway mongod (temp dbpath, random localhost port) and a stub profile-service on 127.0.0.1.
 // Fictional tenant, member and batches; no credentials, no broker.
 //
@@ -118,6 +118,8 @@ function callController(fn, req) {
   });
 }
 
+const { processBatchViaJob } = await import("./helpers/processBatchViaJob.mjs");
+
 const year = new Date().getFullYear();
 let seq = 0;
 const newBatch = (referenceNumber) =>
@@ -135,11 +137,12 @@ const storedCents = (pay) => pay.valueForPeriodSelected ?? pay.fileRow?.valueFor
 // post the batch's payments and return the journal's debit (clearing 1230) and credit totals
 const memberCredit = async () =>
   (await MaterializedBalance.find({ tenantId: TENANT, memberId: MEMBER, accountCode: "2020" }).lean()).reduce((a, b) => a + b.amount, 0);
-async function post(batchPayments) {
+async function post(saved) {
   const before = await memberCredit();
-  const out = await journal.runProcessBatchPayments(new Date(`${year}-03-02`), batchPayments, "deduction", { tenantId: TENANT, userId: "staff-1" });
+  const out = await processBatchViaJob(BatchDetail, saved._id, TENANT);
+  assert.equal(out.success, true, JSON.stringify(out));
   assert.equal(out.failed, 0, JSON.stringify(out.errors));
-  const txns = await GL.find({ tenantId: TENANT, _id: { $in: out.results.map((r) => r.id) } }).lean();
+  const txns = await GL.find({ tenantId: TENANT, docNo: { $in: out.results.map((r) => r.docNo) } }).lean();
   const entries = txns.flatMap((t) => t.entries);
   const sum = (dc) => entries.filter((e) => e.dc === dc).reduce((a, e) => a + e.amount, 0);
   return { debit: sum("D"), credit: sum("C"), balanceDelta: (await memberCredit()) - before, debitCodes: [...new Set(entries.filter((e) => e.dc === "D").map((e) => e.accountCode))] };
@@ -159,7 +162,7 @@ async function manualEntry(amountFields) {
   const { r, saved } = await addProfile(amountFields);
   assert.equal(r.status, 200, JSON.stringify(r.body));
   assert.equal(saved.batchPayments.length, 1);
-  return { stored: storedCents(saved.batchPayments[0]), ...(await post(saved.batchPayments)) };
+  return { stored: storedCents(saved.batchPayments[0]), ...(await post(saved)) };
 }
 async function assertRefused(amountFields, code) {
   const gl = await glCount();
@@ -206,7 +209,7 @@ for (const [label, euros, cents] of CASES.slice(0, 5)) {
     const saved = await BatchDetail.findOne({ _id: batch._id, tenantId: TENANT }).lean();
     assert.equal(saved.batchPayments.length, 1);
     assert.equal(storedCents(saved.batchPayments[0]), cents);
-    const p = await post(saved.batchPayments);
+    const p = await post(saved);
     assert.deepEqual([p.debit, p.credit, p.balanceDelta, p.debitCodes], [cents, cents, -cents, ["1230"]]);
   });
 }
