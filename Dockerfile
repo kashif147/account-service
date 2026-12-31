@@ -13,7 +13,7 @@ COPY . .
 EXPOSE 4000
 
 # node runs as PID 1 (owner direction 2026-12-31, proposal D): SIGTERM from `docker stop` reaches the service
-# directly, and the container exits when node exits. With `npm start` as PID 1 the container stayed up about 4 s
-# after node had exited, out of Docker's 10 s stop grace period (measured 2026-12-30). node does not reap
-# zombies as PID 1; the service starts no child processes. Same command as `npm start`.
+# directly and the container exits when node exits, without depending on npm forwarding the signal. Built from this
+# Dockerfile, `npm start` as PID 1 also stopped in 0 s (2026-12-31); a simulation image with npm took about 4 s.
+# node does not reap zombies as PID 1; the service starts no child processes. Same command as `npm start`.
 CMD ["node", "bin/account-service.js"]

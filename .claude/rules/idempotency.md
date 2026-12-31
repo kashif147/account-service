@@ -164,8 +164,9 @@ waiting for its retry does not hold the queue. Legacy (protocol 1) and failed ba
 SIGTERM / SIGINT run ONE shutdown coordinator (`services/shutdown.coordinator.js`, registered only in
 `bin/account-service.js`): stop accepting, stop schedulers (the running batch stops at its next payment boundary and
 gets a retry; the consumer path claims nothing, `BATCH_SHUTDOWN_DEFERRED`), drain (batch runs, batch write requests,
-DD prepare tick, HTTP requests; `SHUTDOWN_DRAIN_TIMEOUT_MS`, default 5 s; the image runs node as PID 1 (proposal D): with `npm start` as PID 1
-about 4 s of Docker's 10 s grace period were spent after node exited), relay, broker, database, exit 0 / 1 (timeout).
+DD prepare tick, HTTP requests; `SHUTDOWN_DRAIN_TIMEOUT_MS`, default 5 s, inside Docker's 10 s grace period; the
+image runs node as PID 1 (proposal D); an image built from the repository's Dockerfile stopped in 0 s with either
+command, a simulation image took about 4 s with `npm start`), relay, broker, database, exit 0 / 1 (timeout).
 Batch maintenance lock (2026-12-30, `services/batch.maintenance.service.js`, `scripts/batch-maintenance.js`,
 docs/design/BATCH_MAINTENANCE_LOCK.md): a guard document (`batchMaintenanceGuards`, absent = open, unreadable = not
 open) with `begin` (open -> draining), `lock` (needs every acknowledging instance `running: false` or
