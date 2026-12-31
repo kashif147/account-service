@@ -189,17 +189,32 @@ under the old protocol (random docNo, no per-payment key). Options:
 4. **Receipts:** a counts-only, write-once receipt for every step (as the freeze script does).
 5. **No record changes:** no record is corrected, deleted or reversed by any step.
 
-## 9. PROPOSAL C: impact on outstanding broker messages (for approval; not implemented)
+## 9. Broker messages at shutdown (proposal C, IMPLEMENTED in its own PR, owner direction 2026-12-31)
+
+Owner direction: stop accepting new broker messages and safely drain outstanding message handlers.
+
+What happens to messages (unchanged by C):
 
 - **Trigger messages during maintenance:** the consumer runs the job, gets `BATCH_MAINTENANCE`, sends no completion
-  event and acks the message. The batch stays queued, and the cron claims it after the release. Nothing is lost and
-  nothing is processed twice.
-- **Unacked trigger messages at shutdown:** redelivered after the restart. The claim is a compare-and-set on
-  `queued`, so a redelivery processes nothing twice.
-- **During a rollback to 1dcceb0:** its consumer processes queued batches from redelivered or new trigger messages.
-  This is covered by proposal A.
-- **Proposal:** count in-flight consumer handlers of every queue in the drain, and cancel consumption before draining,
-  so a consumer is stopped only with zero unacknowledged messages. This needs a consumer-cancel hook in
-  rabbitmq-middleware (its own repository, separate approval).
-- **Proposal:** for finding 6.4, map a consumer-path result with `recoveryScheduled` to no completion event, as the
-  cron path does.
+  event and acks. The batch stays queued; the cron claims it after the release.
+- **Unacked messages at a stop:** redelivered after the restart. The batch claim is a compare-and-set, so a
+  redelivered trigger processes nothing twice; other consumers rely on their own idempotency. A redelivery does not
+  prove the first delivery caused no side effect, which is why C stops a consumer only with no handler running.
+- **Rollback to 1dcceb0:** its consumer can claim only what is queued; sections 7 and 7b.
+
+What C adds (`src/rabbitMQ/consumerDrain.js`, installed on this service's middleware consumer instance; the
+middleware package is unchanged):
+
+- the coordinator's step `stop-consuming` (after the batch drain) cancels every consumer: the broker delivers no new
+  message to this process;
+- in-flight handlers are counted and the drain waits for them (`deliveries` in the busy report, within
+  `SHUTDOWN_DRAIN_TIMEOUT_MS`); a delivery arriving after the stop is nacked with requeue, never handled;
+- the middleware's retry (ack, then republish after 5 / 10 / 15 s from an in-process timer, lost on exit) is replaced
+  for this instance: during a stop a failed message is nacked with requeue instead; retries already waiting are
+  republished at once by the step `flush-retries` before the broker connection closes;
+- refuses to install (alert `CONSUMER_DRAIN_UNAVAILABLE`) if the middleware's consumer lacks the methods it wraps.
+
+Disclosed: the retry change is an account-side override of the middleware's behaviour; the same fix in
+rabbitmq-middleware (its own repository, separate approval) would cover every service. The consumer-path mapping of
+`recoveryScheduled` (finding 6.4) is not changed here.
+
