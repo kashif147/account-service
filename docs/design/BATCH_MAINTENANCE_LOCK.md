@@ -6,7 +6,8 @@ proposal D are **proposals for separate approval**: nothing in them is implement
 **Not met by this change (owner requirement, 2026-12-30): "the legacy service cannot receive new processing work
 during rollback".** The rollback image (1dcceb0) does not know the guard or the stamp: under the lock it still claims
 and processes a queued batch (proven by `batchRollbackCompat.test.mjs`, "the lock does not stop the rollback
-image"). Closing it needs a rule for queued batches before a rollback: proposal A.
+image"). Closing it needs a rule for queued batches before a rollback: proposal A (section 7, implemented in its own
+PR) covers queued batches; work submitted through the rollback image itself needs the legacy fence (section 7b).
 
 Owner requirements (2026-12-30): the rollback procedure must enforce quiescence. Batch creation and queueing are
 prevented atomically during maintenance, including requests already in flight. Every relevant worker and write path
@@ -78,11 +79,14 @@ Not allowed: locked -> draining, a release by another lock id, any step without 
 2. Stop the service (or wait until every instance acknowledges `running: false`), then
    `node scripts/batch-maintenance.js lock --apply --expect-db=<db> --lock-id=<id> --by=<who>`
    (with `--service-down-confirmed` when the service is down and cannot acknowledge).
-3. `node scripts/batch-rollback-freeze.js` (dry run, counts to the owner), then with approval
+3. `node scripts/batch-maintenance.js requeue-queued --expect-db=<db> --lock-id=<id>` (dry run, counts to the
+   owner), then with approval the same with `--apply --by=<who> --reason=<why>` (section 7). Every queued batch must
+   be returned (exit 0) before step 4: the freeze refuses while one is queued.
+4. `node scripts/batch-rollback-freeze.js` (dry run, counts to the owner), then with approval
    `node scripts/batch-rollback-freeze.js --apply --expect-db=<db> --lock-id=<id> --from-image=<id> --to-image=<id>`.
-4. Run the earlier image. **It does not know the lock:** queued batches remain claimable by it until proposal A is
-   decided.
-5. Roll forward: start the current image, then
+5. Run the earlier image. **It does not know the lock:** no queued batch is left for it, but it still queues and
+   processes work submitted to it (section 7, "not covered").
+6. Roll forward: start the current image, then
    `node scripts/batch-maintenance.js release --apply --expect-db=<db> --lock-id=<id> --by=<who>`. Until the release
    the current code answers 503 on every batch write.
 
@@ -159,23 +163,35 @@ in Compose, which is a container setting and is not to be changed at this stage.
    (`npm start` → `sh` → `node`) and its signal delivery and stop grace period are checked only by the isolated image
    test (prepared, needs approval to run).
 
-## 7. PROPOSAL A: state-transition rules for queued batches (for approval; not implemented)
+## 7. Queued batches before a rollback (proposal A, IMPLEMENTED in its own PR, owner direction 2026-12-31)
 
 During normal maintenance a queued batch simply stays queued, stamped. Nothing claims it until the release, then the
 cron does (claim compare-and-set: once).
 
-For a **rollback to 1dcceb0** it matters, because that image's cron and consumer claim any `queued` batch and post it
-under the old protocol (random docNo, no per-payment key). Options:
+For a **rollback to 1dcceb0** it matters: that image's cron claims every `queued` batch and its consumer path claims
+`queued` (and legacy `processing`) batches, and posts them under the old protocol. Owner direction: controlled,
+audited return of queued batches to pending, only after positively establishing that no financial posting occurred.
 
-- **Q1 (no change):** leave queued batches queued. The old image processes them as it did before the upgrade. Nothing
-  was posted for them yet, so there is no double posting, but they post with the old protocol's weaker guarantees.
-- **Q2 (recommended, explicit step):** a separate `requeue-to-pending` step of the maintenance script, run only in the
-  rollback path, only while locked, and only after the freeze. It applies to a queued batch only when
-  `findPostedTraces` positively finds nothing. The update is a compare-and-set on `batchStatus: "queued"` and its
-  `queueRequestId`, and it pushes a `maintenanceRequeues[]` history entry (when, lock id, by, previous queue request).
-  The step produces a counts-only receipt and is never automatic. Users queue the batch again after the roll forward.
-  A batch with any trace is frozen for reconciliation instead.
-- **Q3 (not recommended):** a new held status. The old queue endpoint does not know it and would queue it again.
+`batch-maintenance.js requeue-queued` (`src/services/batch.rollbackRequeue.service.js`):
+
+- only while the guard is locked under the given lock id, only batches carrying that stamp (raw driver, stamp in the
+  filter); dry run by default, `--apply` needs `--reason`;
+- a queued batch returns to pending only when `findPostedTraces` (primary reads) finds nothing: no posting state, no
+  ledger entry under its protocol-2 prefix, no old-protocol entry carrying its reference, posting never started;
+- one compare-and-set per batch on the state it was read in (status, `queueRequestId`, `queuedAt`, stamp); a batch
+  changed meanwhile is counted, never touched;
+- audited: `maintenanceRequeues[]` (when, who, why, lock id, previous queue request and time, evidence);
+- a batch with traces, or whose check could not be made, **stays queued** and is counted (exit 4). Nothing is frozen,
+  reversed or corrected by this step: finance decides;
+- the freeze (`batch-rollback-freeze.js --apply`) refuses while any batch is queued, so no receipt exists and the
+  rollback cannot go ahead until every queued batch is resolved.
+
+Tested against the rollback image's own code: a returned batch is claimed by neither its cron nor its consumer path
+(a stale `batch.process` message), nor by the current code's consumer path after the release.
+
+**Not covered by A:** work submitted through the rollback image itself. Its queue endpoint queues any pending batch
+(and unknown statuses), and it creates new batches: tested, it queues and processes a pending batch. Closing that
+needs the legacy fence (section 7b, a database configuration change) or a gateway block, each its own approval.
 
 ## 8. PROPOSAL B: financial reconciliation safeguards (for approval; not implemented)
 
