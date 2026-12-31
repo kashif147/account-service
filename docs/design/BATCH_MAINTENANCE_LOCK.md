@@ -237,7 +237,7 @@ redelivery (code reading, 2026-12-31; pre-existing, recorded, NOT changed here):
 
 | Handler | Redelivery |
 |---|---|
-| every ledger posting of a consumer (membership invoice / pro-rata / claim, category change, batch protocol 2, event refund) | not duplicated: fixed docNo, `postBalancedJournal` returns the existing entry under the unique `{tenantId, docNo}` index |
+| ledger postings of the membership invoice / pro-rata / claim, category change and batch protocol 2 consumers | not duplicated, sequential or concurrent: fixed docNo, `postBalancedJournal` returns the existing entry under the unique `{tenantId, docNo}` index (exception: two concurrent membership copies straddling 1 January, the index covers one year's docNo) |
 | `batch.process.requested.v1` | GL once (claim compare-and-set); its `batch.process.completed.v1` is sent again: "already processed" after completion, or a false "failed" after a mid-run crash for a batch that guarded recovery will resume |
 | `events.event.cancelled.v1` | sequential redelivery skipped (Refund read first); two copies running at once (two instances or a duplicate publish) on the manual (non-Stripe) path can each create a Refund and a ledger entry (read-then-create, docNo from the new Refund id, no unique index behind the read); a crash after the Refund is created skips its ledger entry on redelivery (lost, not duplicated) |
 | `members.subscription.current.updated.v1` | idempotent sequentially; a crash between the invoice and the pro-rata posting loses the pro-rata for good |
