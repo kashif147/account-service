@@ -47,8 +47,14 @@ in reverse (net effect DR income code / CR clearing code, since that's the net e
 original Receipt→Invoice→Claim triple), rather than `payments.service.js`'s membership-oriented
 `postJournalForRefund()` (DR member 2020 bucket) — the two payment domains use structurally
 different accounts, so one function cannot correctly reverse the other's postings. Idempotency
-guard: `Refund.findOne({tenantId, paymentId, "metadata.reason":"event_cancellation"})` before
-creating anything, so a redelivered RabbitMQ message is a safe no-op.
+guard (P0 fix 2026-12-31): each event-cancellation Refund carries `eventCancellationKey`
+(`evtcancel:{paymentId}`) under a partial unique `{tenantId, eventCancellationKey}` index
+(`tenant_eventCancellationKey_unique`, created explicitly by `ensureEventCancellationRefundIndex()` at
+startup because `autoIndex` is off in production). The handler first looks the Refund up (by key, or by
+`metadata.reason` for rows created before the key); a concurrent copy that loses the create on the index
+adopts the winner's Refund, so its ledger docNo (`RFD-EVT-{refund id}`) is the same and nothing is posted
+twice. Until the index is confirmed the handler refunds nothing and throws (the message is retried). Matrix:
+`src/tests/eventCancellationRefundIdempotency.test.mjs` (throwaway replica set).
 
 # SEPA Direct Debit
 

@@ -72,6 +72,15 @@ export async function connectDB(
   } catch (e) {
     logger.warn({ err: e.message, collection: "batchdetails" }, "Batch idempotency index creation failed");
   }
+  // Event-cancellation refunds' duplicate guard (P0, 2026-12-31): unique {tenantId, eventCancellationKey} on
+  // refunds. Until it is confirmed the events.event.cancelled.v1 consumer refunds nothing (message retried).
+  try {
+    const { ensureEventCancellationRefundIndex } = await import("../models/refund.model.js");
+    const ok = await ensureEventCancellationRefundIndex();
+    logger.info({ collection: "refunds", uniqueIndexConfirmed: ok }, "Event-cancellation refund key index ensured");
+  } catch (e) {
+    logger.warn({ err: e.message, collection: "refunds" }, "Event-cancellation refund key index creation failed");
+  }
   // Ledger integrity gate (design 2.14): confirmed at startup so a missing unique index or missing
   // transaction support is alerted before the first posting; posting and batch claims stay closed (503)
   // until it is confirmed, and it is re-checked on demand.

@@ -16,7 +16,7 @@
 // whose net effect is DR clearing / CR income - so the correct reversal here
 // mirrors THAT shape (DR income / CR clearing), not the membership one.
 import Payment from "../models/payment.model.js";
-import Refund from "../models/refund.model.js";
+import Refund, { ensureEventCancellationRefundIndex } from "../models/refund.model.js";
 import { getStripe } from "../lib/stripe.js";
 import { postBalancedJournal } from "../controllers/journal.controller.js";
 import logger from "../config/logger.js";
@@ -30,7 +30,41 @@ const EVENT_INCOME_CODE_BY_CATEGORY = { CPD: "4510", EVENT: "4520" };
 // processEventCancellationRefunds's second argument instead of ESM module
 // mocking (jest.unstable_mockModule isn't available on the jest version
 // installed here - see eventCancellationRefund.service.test.js).
-const defaultDeps = { Payment, Refund, getStripe, postBalancedJournal, logger };
+const defaultDeps = { Payment, Refund, getStripe, postBalancedJournal, logger, ensureRefundKeyIndex: ensureEventCancellationRefundIndex };
+
+// One event-cancellation Refund per payment (P0, owner 2026-12-31): the Refund carries this key under a unique
+// {tenantId, eventCancellationKey} index, so of two copies of the message running at once (two instances, a
+// duplicate publish, a redelivery overlapping the first run) exactly one creates the Refund; the other adopts
+// it. The ledger docNo comes from that one Refund's id, so both reach the same docNo and postBalancedJournal
+// returns the existing entry instead of posting again.
+export const eventCancellationKey = (paymentId) => `evtcancel:${String(paymentId)}`;
+const isDuplicateKey = (err) => err?.code === 11000 || err?.code === 11001;
+
+/** The event-cancellation Refund of this payment: by key, or (created before the key existed) by reason. */
+function findEventCancellationRefund({ tenantId, paymentId, deps }) {
+  return deps.Refund.findOne({
+    tenantId,
+    $or: [{ eventCancellationKey: eventCancellationKey(paymentId) }, { paymentId, "metadata.reason": "event_cancellation" }],
+  }).lean();
+}
+
+/** The payment already has its event-cancellation Refund (a redelivery, or a concurrent copy created it first):
+ * nothing more is done for it (no second Refund, no second ledger entry). */
+async function completeExistingRefund({ registrationId, existing }) {
+  return { registrationId, refundId: String(existing._id), skipped: true, reason: "already_refunded" };
+}
+
+/** Creates the Refund with the payment's key; a concurrent copy that created it first is adopted instead. */
+async function createOrAdoptRefund({ tenantId, paymentId, doc, deps }) {
+  try {
+    return { created: await deps.Refund.create({ ...doc, eventCancellationKey: eventCancellationKey(paymentId) }) };
+  } catch (err) {
+    if (!isDuplicateKey(err)) throw err;
+    const existing = await findEventCancellationRefund({ tenantId, paymentId, deps });
+    if (!existing) throw err;
+    return { existing };
+  }
+}
 
 function resolveEventIncomeCode(eventCategoryCode) {
   return EVENT_INCOME_CODE_BY_CATEGORY[eventCategoryCode] || DEFAULT_EVENTS_INCOME_CODE;
@@ -138,14 +172,8 @@ async function refundOneCandidate({ tenantId, eventId, candidate, deps }) {
   // Idempotency: a redelivered events.event.cancelled.v1 (or a crash after
   // Stripe refund but before this returns) must never refund the same
   // payment twice.
-  const already = await deps.Refund.findOne({
-    tenantId,
-    paymentId,
-    "metadata.reason": "event_cancellation",
-  }).lean();
-  if (already) {
-    return { registrationId, skipped: true, reason: "already_refunded" };
-  }
+  const already = await findEventCancellationRefund({ tenantId, paymentId, deps });
+  if (already) return completeExistingRefund({ tenantId, registrationId, existing: already, deps });
 
   const payment = await deps.Payment.findOne({ _id: paymentId, tenantId });
   if (!payment) {
@@ -207,7 +235,7 @@ async function refundOneCandidate({ tenantId, eventId, candidate, deps }) {
       { idempotencyKey: `event-cancel-refund:${paymentId}` },
     );
 
-    refundDoc = await deps.Refund.create({
+    const made = await createOrAdoptRefund({ tenantId, paymentId, deps, doc: {
       tenantId,
       paymentId: payment._id,
       mode: "stripe",
@@ -222,7 +250,9 @@ async function refundOneCandidate({ tenantId, eventId, candidate, deps }) {
       },
       memo: "Event cancelled - automatic refund",
       metadata,
-    });
+    } });
+    if (made.existing) return completeExistingRefund({ tenantId, registrationId, existing: made.existing, deps });
+    refundDoc = made.created;
 
     await deps.Payment.updateOne(
       { _id: payment._id, tenantId },
@@ -234,7 +264,7 @@ async function refundOneCandidate({ tenantId, eventId, candidate, deps }) {
     // since events registrations don't currently record how a manual payment
     // was physically collected - finance can correct payoutMethod by hand if
     // the actual method differed.
-    refundDoc = await deps.Refund.create({
+    const made = await createOrAdoptRefund({ tenantId, paymentId, deps, doc: {
       tenantId,
       paymentId: payment._id,
       mode: "external",
@@ -245,7 +275,9 @@ async function refundOneCandidate({ tenantId, eventId, candidate, deps }) {
       payoutMethod: "bank_transfer",
       memo: "Event cancelled - automatic refund",
       metadata,
-    });
+    } });
+    if (made.existing) return completeExistingRefund({ tenantId, registrationId, existing: made.existing, deps });
+    refundDoc = made.created;
 
     await deps.Payment.updateOne(
       { _id: payment._id, tenantId },
@@ -289,6 +321,19 @@ export async function processEventCancellationRefunds(payload, deps = defaultDep
     return { processed: 0, results: [], rejected: "tenant_mismatch" };
   }
   const tenantId = envelopeTenantId;
+
+  // fail closed: without the confirmed unique key two copies could each refund; nothing is refunded and the
+  // message is retried by the consumer (thrown)
+  let guardReady = false;
+  try {
+    guardReady = await deps.ensureRefundKeyIndex();
+  } catch (err) {
+    deps.logger.error({ err: err?.message }, "event cancellation refund key index check failed");
+  }
+  if (!guardReady) {
+    deps.logger.error({ alert: "EVENT_REFUND_GUARD_UNCONFIRMED", tenantId, eventId }, "events.event.cancelled.v1: refund duplicate guard not confirmed - nothing refunded, message retried");
+    throw new Error("EVENT_REFUND_GUARD_UNCONFIRMED");
+  }
 
   const results = [];
   for (const candidate of refundCandidates) {
