@@ -216,7 +216,7 @@ test("validation refusals are durable row failures (rejected), counted once; the
   assert.equal((await glOf(b)).length, 2);
 });
 
-test("transactions unavailable mid-batch: the batch stops as interrupted (not failed rows), frozen with reconciliation", async () => {
+test("transactions unavailable mid-batch: the batch stops as interrupted (not failed rows) with a guarded retry scheduled; the retry posts the rest once", async () => {
   const b = await newBatch({ amounts: [1000, 2000, 3000] });
   const realCreate = GL.create.bind(GL);
   let n = 0;
@@ -236,15 +236,27 @@ test("transactions unavailable mid-batch: the batch stops as interrupted (not fa
     GL.create = realCreate;
   }
   assert.equal(run.success, false);
-  assert.equal(run.code, "BATCH_PROCESSING_INTERRUPTED");
+  assert.equal(run.interrupted, true);
+  assert.equal(run.recoveryScheduled, true);
+  assert.equal(run.failed, 0, "an infrastructure error is never a failed row");
   const after = await reload(b);
-  assert.equal(after.batchStatus, "failed");
-  assert.ok(after.processingInterruptedAt);
-  assert.equal(after.requiresReconciliation, true);
-  assert.equal(after.failedTransactions, 0, "an infrastructure error is never a failed row");
-  assert.equal(after.processedTransactions, 1);
+  assert.equal(after.batchStatus, "processing_in_progress");
+  assert.equal(after.recoveryState, "pending");
+  assert.equal(after.recoveryAttempts, 1);
+  assert.equal(after.processingFailedAt, null);
   assert.equal((await glOf(b)).length, 1);
   assert.equal((await postingsOf(b)).length, 1);
+  await assertBalancesMatchLedger();
+  // the retry when due
+  const { claimDueRecovery } = await import("../services/batch.guardedRecovery.service.js");
+  await BatchDetail.updateOne({ _id: b._id, tenantId: TENANT }, { $set: { recoveryNotBefore: new Date(Date.now() - 1000) } });
+  const claimId = `claim-${oid()}`;
+  assert.ok(await claimDueRecovery({ claimId }));
+  const resumed = await runBatchProcessing(String(b._id), TENANT, { alreadyClaimed: true, claimId });
+  assert.equal(resumed.success, true, JSON.stringify(resumed));
+  assert.equal((await reload(b)).batchStatus, "processed");
+  assert.equal((await glOf(b)).length, 3);
+  assert.equal((await postingsOf(b)).length, 3);
   await assertBalancesMatchLedger();
 });
 

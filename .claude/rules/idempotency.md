@@ -148,8 +148,21 @@ docNo `batch-v2-{batchDetailId}-{paymentId}`, its roll-up and its event; the cre
 it. A payment with a posting state is never posted again (replay); a GL entry under its docNo without one is
 an integrity failure. Only the row's own validation refusals are row failures (`rejected`, durable); a ledger refusal (e.g. an
 unknown account: batch-wide) stops the batch as `BATCH_POSTING_REFUSED`. Claim loss stops the
-run; integrity failures, transactions unavailable, an unresolved commit or any other error stop the batch
-(failed + marker + reconciliation; c2 adds guarded resume), never counted as failed rows. An uncertain commit
+run; integrity failures and ledger refusals freeze the batch (failed + marker + reconciliation), never counted
+as failed rows. Guarded recovery (increment c2, `services/batch.guardedRecovery.service.js`): a recoverable
+interruption of a protocol-2 batch (no progress past the lease, transactions unavailable, an unresolved commit,
+a graceful shutdown, any other error) is not frozen: the batch STAYS `processing_in_progress` (refused by every
+earlier image's queue endpoint and claimed by none of their workers; their lease recovery freezes it) with a
+`recovery-` claim (the old worker is fenced out), `recoveryState: "pending"`, `recoveryAttempts` (persisted),
+`recoveryNotBefore` (2 / 10 / 30 min, `BATCH_RECOVERY_DELAYS_MS`) and `recoveryHistory`. Before scheduling it is
+reconciled (`checkBatchPostingIntegrity`): an inconsistency freezes it at once, an unreadable check changes
+nothing. A due retry is claimed first by the cron (one compare-and-set, `recoveryState: "resuming"`), runs the
+same job (posted payments replay by their key) and clears the recovery state when processed. A fourth
+interruption freezes it (`BATCH_RECOVERY_EXHAUSTED`, completion event status failed: finance notified). A batch
+waiting for its retry does not hold the queue. Legacy (protocol 1) and failed batches are never resumed.
+SIGTERM / SIGINT drain the running batch (`drainBatchProcessing`: it stops at the next payment boundary and
+gets a retry). Matrix: `src/tests/batchGuardedRecovery.test.mjs`, crash points in `batchCreateDuplicate.test.mjs`
+(each crash point now resumes and completes with every payment once). Rollback: docs/design/BATCH_POSTING_ROLLBACK_PLAN.md; before running an earlier image, `scripts/batch-rollback-freeze.js` (dry run by default; `--apply --expect-db --from-image --to-image`, service stopped, refuses while an old-protocol batch is in progress) freezes validation-failed batches (marker) and protocol-2 batches in progress (failed + marker + reconciliation) and writes a counts-only receipt. Races: it refuses (nothing changed) while a batch has progress inside the lease (not waiting for a retry) or while any write reaches `batchdetails` / `batchPaymentPostings` during a quiet window (`--quiet-ms`, default 90 s, at least two cron intervals); after the freeze a second window: any write makes the run incomplete (exit 4, no receipt). It connects without `connectDB`, so it creates no index or collection. `scripts/test/rollback-image-isolated.sh` (prepared; needs owner approval to run) runs the same matrix inside the exact deployed image on an internal docker network with a throwaway replica set. A recovery state without the protocol marker is never retried and is frozen by the lease recovery like a legacy batch. Matrix: `src/tests/batchRollbackCompat.test.mjs` runs the rollback image's own code (1dcceb0, tree checked) in a child process against those states. An uncertain commit
 is resolved by the posting key. Counts come from the posting state; `processed` only when posted + rejected =
 payments and the batch reconciles with the ledger (`checkBatchPostingIntegrity`, also run before posting).
 Payment ids must be present and distinct. Validation-failed (owner 2026-12-29,
@@ -173,7 +186,7 @@ server's transaction lifetime limit (60 s): a dead worker's open transaction hol
 the server aborts it. No `postingRefs`
 for protocol 2. The old random-docNo `runProcessBatchPayments` is removed. Matrix:
 `src/tests/batchPostingProtocol2.test.mjs`, crash points in `batchCreateDuplicate.test.mjs`. Still open:
-c2 (own statuses legacy workers never claim, 3 guarded recovery attempts), reconciliation view,
+reconciliation view,
 persistent alerts (docs/design/BATCH_POSTING_PERMANENT_FIX.md). Possible duplicate batch (Option
 C, 2026-12-29): with a new key, a non-deleted batch of the tenant with the same type, reference number
 (trimmed, case-insensitive), batch date and payment date (never one with this request's own key) gives

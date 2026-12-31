@@ -24,12 +24,23 @@ const freePort = () =>
     srv.on("error", reject);
   });
 
-export async function startLedgerDb(dbName) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "as-ledger-tx-mongod-"));
-  const port = await freePort();
-  const proc = spawn("mongod", ["--dbpath", dir, "--port", String(port), "--bind_ip", "127.0.0.1", "--quiet"], { stdio: "ignore" });
+// externalUrl: an already running throwaway replica set (the isolated rollback-image run, where no mongod
+// binary exists); the database name is set on it, and only that database is dropped
+export async function startLedgerDb(dbName, { externalUrl = null } = {}) {
+  let dir = null;
+  let proc = null;
+  let uri;
+  if (externalUrl) {
+    const u = new URL(externalUrl);
+    u.pathname = `/${dbName}`;
+    uri = u.toString();
+  } else {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "as-ledger-tx-mongod-"));
+    const port = await freePort();
+    proc = spawn("mongod", ["--dbpath", dir, "--port", String(port), "--bind_ip", "127.0.0.1", "--quiet"], { stdio: "ignore" });
+    uri = `mongodb://127.0.0.1:${port}/${dbName}`;
+  }
   const mongoose = (await import("mongoose")).default;
-  const uri = `mongodb://127.0.0.1:${port}/${dbName}`;
   for (let i = 0; i < 100; i += 1) {
     try {
       await mongoose.connect(uri, { serverSelectionTimeoutMS: 500, autoIndex: false });
@@ -50,6 +61,11 @@ export async function startLedgerDb(dbName) {
   const { ensureTenantChartOfAccounts } = await import("../../services/coaProvisioning.service.js");
   await ensureTenantChartOfAccounts(TENANT);
   const stop = async () => {
+    if (!proc) {
+      await mongoose.connection.db.dropDatabase().catch(() => {});
+      await mongoose.disconnect().catch(() => {});
+      return;
+    }
     await mongoose.disconnect().catch(() => {});
     proc.kill("SIGTERM");
     try {
@@ -58,7 +74,8 @@ export async function startLedgerDb(dbName) {
       /* mongod still closing */
     }
   };
-  return { mongoose, models, stop };
+  // uri: for a child process that must use the same throwaway database (rollback compatibility)
+  return { mongoose, models, stop, uri };
 }
 
 export const invoiceLines = (memberId, amount) => [

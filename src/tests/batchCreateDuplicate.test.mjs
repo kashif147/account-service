@@ -710,35 +710,66 @@ async function failPartWay(batchId) {
   }
 }
 
-test("partial failure: posted payments stay, the batch is failed with a permanent marker, and it is never processed again", { skip }, async () => {
+test("a failure after posting (the completion write fails): guarded retries complete it without posting again; a failure that persists is frozen after 3 attempts and never processed again", { skip }, async () => {
+  // batches other tests left in progress would hold the cron's queue
+  await BatchDetail.updateMany({ tenantId: { $in: [TA, TB] }, batchStatus: { $in: ["queued", "processing", "processing_in_progress"] } }, { $set: { batchStatus: "processed" } });
   const ref = "BR-PARTFAIL";
   const r1 = await create(fields({ referenceNumber: ref, idempotencyKey: key("partfail") }), { file: oneRow() });
   assert.equal((await addManual(r1.id, ref, key("partfail-m1"))).status, 200);
   assert.equal((await processBatch(r1.id)).status, 202);
   const run = await failPartWay(r1.id);
   assert.equal(run.success, false, JSON.stringify(run));
-  const failed = await BatchDetail.findOne({ _id: r1.id, tenantId: TA }).lean();
-  assert.equal(failed.batchStatus, "failed");
-  assert.ok(failed.processingFailedAt instanceof Date);
+  assert.equal(run.recoveryScheduled, true);
+  await assertWaitingForRetry(r1.id, 1);
   const posted = await batchGl(ref);
   assert.equal(posted, 2, "both payments were posted before the failure");
   const glBefore = await GL.countDocuments({ tenantId: TA });
 
-  // repeated and concurrent re-processing attempts: all refused, nothing queued or posted
+  // repeated and concurrent re-processing requests and duplicate deliveries: refused, nothing posted
   const rs = await Promise.all([1, 2, 3, 4, 5].map(() => processBatch(r1.id)));
-  assert.deepEqual(rs.map((r) => [r.status, r.json?.code]), [1, 2, 3, 4, 5].map(() => [409, "BATCH_PROCESSING_FAILED"]));
-  assert.match(rs[0].json.message, /may already be posted/);
-  // duplicate delivery to the job, and the cron's claim, post nothing
+  assert.ok(rs.every((r) => r.status === 400), JSON.stringify(rs.map((r) => r.status)));
   const again = await Promise.all([1, 2].map(() => runBatchProcessing(r1.id, TA, {})));
   assert.ok(again.every((r) => !r.success && !r.processed), JSON.stringify(again));
-  assert.equal(await batchGl(ref), posted);
   assert.equal(await GL.countDocuments({ tenantId: TA }), glBefore);
 
-  // existing records preserved: same payments on the batch, its ledger entries untouched
+  // the failure persists: each due retry replays the 2 posted payments (no new entry) and fails again
+  const real = BatchDetail.updateOne.bind(BatchDetail);
+  BatchDetail.updateOne = function (filter, update, ...rest) {
+    if (update?.$set?.batchStatus === "processed") throw new Error("simulated persistent database failure");
+    return real(filter, update, ...rest);
+  };
+  try {
+    for (const attempt of [2, 3]) {
+      await makeRetryDue(r1.id);
+      await cronTick();
+      await assertWaitingForRetry(r1.id, attempt);
+    }
+    await makeRetryDue(r1.id);
+    await cronTick();
+  } finally {
+    BatchDetail.updateOne = real;
+  }
+  const frozen = await BatchDetail.findOne({ _id: r1.id, tenantId: TA }).lean();
+  assert.equal(frozen.batchStatus, "failed");
+  assert.ok(frozen.processingFailedAt instanceof Date);
+  assert.equal(frozen.requiresReconciliation, true);
+  assert.equal(frozen.recoveryAttempts, 3, "never more than 3 automatic attempts");
+  assert.match(frozen.processingFailureReason, /^BATCH_RECOVERY_EXHAUSTED: interrupted again after 3 automatic recovery attempt/);
+  assert.equal(frozen.recoveryState, null);
+  assert.equal(await batchGl(ref), posted, "retries never posted a payment twice");
+  assert.equal(await GL.countDocuments({ tenantId: TA }), glBefore);
+  await assertLedgerMatchesBalances();
+
+  // frozen for good: refused by hand, never claimed by the cron
+  const rs2 = await Promise.all([1, 2, 3].map(() => processBatch(r1.id)));
+  assert.deepEqual(rs2.map((r) => [r.status, r.json?.code]), [1, 2, 3].map(() => [409, "BATCH_PROCESSING_FAILED"]));
+  assert.match(rs2[0].json.message, /may already be posted/);
+  await makeRetryDue(r1.id);
+  await cronTick();
+  assert.equal(await batchGl(ref), posted);
   const after = await BatchDetail.findOne({ _id: r1.id, tenantId: TA }).lean();
-  assert.equal(after.batchPayments.length, failed.batchPayments.length);
   assert.equal(after.batchStatus, "failed");
-  assert.equal(String(after.processingFailedAt), String(failed.processingFailedAt));
+  assert.equal(String(after.processingFailedAt), String(frozen.processingFailedAt));
 });
 
 test("the marker holds even if the status is changed back: re-queue refused, and the job will not claim a queued batch that carries it", { skip }, async () => {
@@ -907,6 +938,19 @@ async function withLease(ms, fn) {
   }
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// a guarded retry that is due now (as if its delay had passed)
+const makeRetryDue = (id) => BatchDetail.collection.updateOne({ _id: new mongoose.Types.ObjectId(String(id)) }, { $set: { recoveryNotBefore: new Date(Date.now() - 1000) } });
+async function assertWaitingForRetry(id, attempt) {
+  const w = await BatchDetail.findOne({ _id: id, tenantId: TA }).lean();
+  assert.equal(w.batchStatus, "processing_in_progress", "stays processing_in_progress (refused by earlier images' queue endpoint)");
+  assert.equal(w.recoveryState, "pending");
+  assert.equal(w.recoveryAttempts, attempt);
+  assert.match(String(w.processingClaimId), /^recovery-/, "the dead worker's claim is revoked");
+  assert.ok(w.recoveryNotBefore > new Date(), "controlled delay");
+  assert.equal(w.processingFailedAt, null);
+  assert.equal(w.recoveryHistory.length, attempt);
+  return w;
+}
 
 // Protocol 2 (permanent posting protection): each payment's posting state, ledger entry, balance roll-up and
 // event commit in ONE transaction, so whatever the crash point, every ledger entry of the batch has its
@@ -919,7 +963,7 @@ for (const [killAt, posted] of [
   ["during-posting", 1],
   ["after-posting", 3],
 ]) {
-  test(`restart ${killAt.replace(/-/g, " ")}: classified failed + requires reconciliation, never resumed, every ledger entry committed with its posting state; the next batch proceeds`, { skip }, async () => {
+  test(`restart ${killAt.replace(/-/g, " ")}: a guarded retry is scheduled (not frozen), the next batch proceeds, and the retry completes the batch with every payment posted exactly once`, { skip }, async () => {
     await settleOtherBatches();
     const ref = `BR-KILL-${killAt.toUpperCase()}`;
     const id = await batchOf(ref, `kill-${killAt}`, 2); // 3 payments
@@ -945,28 +989,38 @@ for (const [killAt, posted] of [
 
     // within the lease the stranded batch is not classified (it might still be alive)
     assert.deepEqual(await recoverInterruptedBatches(), []);
-    // the restarted service: once there is no progress for longer than the lease, its cron classifies
-    // the batch and goes on with the next one
+    // the restarted service: once there is no progress for longer than the lease, its cron schedules a
+    // guarded retry (attempt 1 of 3, delayed) and goes on with the next batch while the retry waits
     await withLease(30, async () => {
       await sleep(60);
       await cronTick();
     });
-    const failed = await BatchDetail.findOne({ _id: id, tenantId: TA }).lean();
-    assert.equal(failed.batchStatus, "failed");
-    assert.ok(failed.processingFailedAt && failed.processingInterruptedAt);
-    assert.equal(failed.requiresReconciliation, true);
-    assert.match(failed.processingFailureReason, killAt === "before-posting" ? /before posting/ : /after posting began/);
-    assert.match(failed.processingFailureReason, new RegExp(`Protocol 2: ${posted} payment\\(s\\) posted, each committed with its posting state`));
-    assert.equal(await batchGl(ref), posted, "never resumed");
+    await assertWaitingForRetry(id, 1);
+    assert.equal(await batchGl(ref), posted, "not resumed before its delay");
     await assertPostingStateMatchesLedger(id, ref, posted);
-    assert.equal((await BatchDetail.findOne({ _id: nextId, tenantId: TA }).lean()).batchStatus, "processed");
+    assert.equal((await BatchDetail.findOne({ _id: nextId, tenantId: TA }).lean()).batchStatus, "processed", "the waiting retry does not hold the queue");
     assert.equal(await batchGl(nextRef), 1);
-
-    // never processed again or deleted, by hand or by the cron
-    assert.equal((await processBatch(id)).json?.code, "BATCH_PROCESSING_FAILED");
-    assert.equal((await deleteBatch(id)).json?.code, "BATCH_PROCESSING_FAILED");
-    await cronTick();
+    // a CRM process request or a duplicate delivery cannot start it: it is not pending, not queued
+    assert.equal((await processBatch(id)).status, 400);
+    assert.equal((await runBatchProcessing(String(id), TA, {})).success, false);
+    await cronTick(); // not due yet
     assert.equal(await batchGl(ref), posted);
+
+    // the retry is due: reconciled with the ledger first, then completed; every payment exactly once
+    await makeRetryDue(id);
+    await cronTick();
+    const done = await BatchDetail.findOne({ _id: id, tenantId: TA }).lean();
+    assert.equal(done.batchStatus, "processed", JSON.stringify([done.processingFailureReason, done.recoveryHistory]));
+    assert.equal(done.recoveryState, null);
+    assert.equal(done.processingFailedAt, null);
+    assert.equal(done.recoveryAttempts, 1);
+    assert.equal(await batchGl(ref), 3, "each of the 3 payments once");
+    await assertPostingStateMatchesLedger(id, ref, 3);
+    await assertLedgerMatchesBalances();
+    const all = await GL.find({ tenantId: TA, memo: { $regex: `Ref: ${ref}( |$)` } }).select("docNo").lean();
+    assert.equal(await OutboxEvent.countDocuments({ eventKey: { $in: all.map((e) => `journal.created:${TA}:${e.docNo}`) } }), 3, "one event per entry");
+    await cronTick();
+    assert.equal(await batchGl(ref), 3);
   });
 }
 
@@ -1055,7 +1109,7 @@ test("a journal event that fails to publish after the ledger write: each payment
   await assertLedgerMatchesBalances();
 });
 
-test("a hung worker is classified; when it wakes it posts nothing more (its open transaction was aborted) and cannot overwrite the outcome", { skip }, async () => {
+test("a hung worker gets a guarded retry; when it wakes it posts nothing more (its claim was revoked, its transaction aborted) and cannot overwrite the outcome; the retry completes the batch once", { skip }, async () => {
   await settleOtherBatches();
   const ref = "BR-HUNG";
   const id = await batchOf(ref, "hung", 2); // 3 payments
@@ -1095,10 +1149,7 @@ test("a hung worker is classified; when it wakes it posts nothing more (its open
       // the same service's next tick: classifies the hung batch, then runs the next one
       await cronTick();
     });
-    const failed = await BatchDetail.findOne({ _id: id, tenantId: TA }).lean();
-    assert.equal(failed.batchStatus, "failed");
-    assert.equal(failed.requiresReconciliation, true);
-    assert.match(failed.processingFailureReason, /Protocol 2: 1 payment\(s\) posted, each committed with its posting state/);
+    await assertWaitingForRetry(id, 1);
     assert.equal((await BatchDetail.findOne({ _id: nextId, tenantId: TA }).lean()).batchStatus, "processed", "the queue was not blocked");
     assert.equal(await batchGl(nextRef), 1);
     // the hung worker wakes
@@ -1107,11 +1158,18 @@ test("a hung worker is classified; when it wakes it posts nothing more (its open
   } finally {
     GL.create = realCreate;
   }
-  const after = await BatchDetail.findOne({ _id: id, tenantId: TA }).lean();
-  assert.equal(after.batchStatus, "failed", "the late worker did not overwrite the classification");
-  assert.equal(await batchGl(ref), 1, "the payment in flight did not post (its transaction was aborted, and the retry found the claim gone); the third never did");
+  const after = await assertWaitingForRetry(id, 1);
+  assert.equal(after.recoveryHistory.length, 1, "the late worker did not overwrite the classification");
+  assert.equal(await batchGl(ref), 1, "the payment in flight did not post (its transaction was aborted, and its claim was gone); the third never did");
   await assertPostingStateMatchesLedger(id, ref, 1);
   assert.equal(after.processedTransactions, 0, "progress counters were not overwritten");
+  // the retry: the posted payment is replayed by its key, the other two are posted once
+  await makeRetryDue(id);
+  await cronTick();
+  assert.equal((await BatchDetail.findOne({ _id: id, tenantId: TA }).lean()).batchStatus, "processed");
+  assert.equal(await batchGl(ref), 3);
+  await assertPostingStateMatchesLedger(id, ref, 3);
+  await assertLedgerMatchesBalances();
 });
 
 test("classification is a compare-and-set: concurrent classifiers classify a stale batch once, and an alert is logged", { skip }, async () => {
