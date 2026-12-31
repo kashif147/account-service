@@ -9,7 +9,8 @@ D (finding 6.1). Each section describes what its own PR adds; none of it is in e
 during rollback".** The rollback image (1dcceb0) does not know the guard or the stamp: under the lock it still claims
 and processes a queued batch (proven by `batchRollbackCompat.test.mjs`, "the lock does not stop the rollback
 image"). Closing it needs a rule for queued batches before a rollback: proposal A (section 7, implemented in its own
-PR) covers queued batches; work submitted through the rollback image itself needs the legacy fence (section 7b).
+PR) covers queued batches; work submitted through the rollback image itself is refused by the legacy fence (section 7b,
+its own PR, a database configuration change).
 
 Owner requirements (2026-12-30): the rollback procedure must enforce quiescence. Batch creation and queueing are
 prevented atomically during maintenance, including requests already in flight. Every relevant worker and write path
@@ -86,9 +87,11 @@ Not allowed: locked -> draining, a release by another lock id, any step without 
    be returned (exit 0) before step 4: the freeze refuses while one is queued.
 4. `node scripts/batch-rollback-freeze.js` (dry run, counts to the owner), then with approval
    `node scripts/batch-rollback-freeze.js --apply --expect-db=<db> --lock-id=<id> --from-image=<id> --to-image=<id>`.
-5. Run the earlier image. **It does not know the lock:** no queued batch is left for it, but it still queues and
-   processes work submitted to it (section 7, "not covered").
-6. Roll forward: start the current image, then
+5. With its own approval, `node scripts/batch-maintenance.js fence-legacy --expect-db=<db> --lock-id=<id>` (dry
+   run), then `--apply` (section 7b, a database configuration change).
+6. Run the earlier image. It does not know the lock; with the fence it creates, queues and claims nothing. Without the
+   fence it still queues and processes work submitted to it (section 7, "not covered").
+7. Roll forward: start the current image, `unfence-legacy --apply`, then
    `node scripts/batch-maintenance.js release --apply --expect-db=<db> --lock-id=<id> --by=<who>`. Until the release
    the current code answers 503 on every batch write.
 
@@ -202,6 +205,49 @@ Tested against the rollback image's own code: a returned batch is claimed by nei
 **Not covered by A:** work submitted through the rollback image itself. Its queue endpoint queues any pending batch
 (and unknown statuses), and it creates new batches: tested, it queues and processes a pending batch. Closing that
 needs the legacy fence (section 7b, a database configuration change) or a gateway block, each its own approval.
+
+## 7b. Legacy fence (owner 2026-12-31: "the legacy rollback image must not be allowed to process new work")
+
+**A database configuration change** (`collMod` on `batchdetails`), in its own PR. Installed only by the maintenance
+procedure while the lock is held, never by the service (no start, `connectDB` or index path touches it). Applying it
+on any environment needs its own approval, and the D-IDX before/after record of collections will show the collection
+option while it is installed. The BW-1 maintenance workstream records collection options in its account inventory:
+a fence applied without its pins being taken again makes its pre-stop check hold, so any approved application is
+coordinated with that workstream first and its DEV / UAT pins are re-taken.
+
+**An existing validator is preserved.** The fence is installed as `{ $and: [existing, fence] }`, so every existing
+rule keeps applying; the existing validator (stored as canonical Extended JSON, so regexes and BSON types survive) and
+its `validationLevel` / `validationAction` are restored exactly by `unfence-legacy`. The composition is exact only
+for an existing validator enforced as strict / error, which is what the fence needs: with `moderate` or `warn`, or
+when a document already violates the existing rule, strict enforcement would newly refuse writes the existing
+setting allows, so `fence-legacy` refuses and changes nothing. `release` is blocked only by the fence, not by a
+restored validator. Fenced statuses are matched case-insensitively.
+
+Why a validator: the rollback image knows neither the guard nor the stamp, and every document state it refuses
+somewhere it claims elsewhere (or it queues statuses it does not know). A validator is enforced by the server on every
+client's inserts and updates, whatever image sends them.
+
+Rule (`validationLevel: "strict"`, `validationAction: "error"`): every inserted or updated batch document carries this
+lock's `maintenanceLockId` AND has a `batchStatus` other than `queued`, `processing`, `processing_in_progress`.
+
+| Path of the rollback image (tested against its own code, 1dcceb0) | With the fence |
+|---|---|
+| create a batch | refused (no stamp, code 121): nothing created |
+| queue a pending batch (`POST /process`) | its first write (-> queued) refused: it answers 500, the batch stays pending |
+| cron claim, consumer claim (a stale `batch.process` message) | nothing queued to claim; the claim write would be refused anyway |
+| lease recovery | nothing in progress (the freeze ran first) |
+| edit a pending batch (add a payment, exclude, resolve) | allowed: no posting |
+| delete a pending batch | allowed: MongoDB does not validate deletes (disclosed; no posting) |
+
+Ledger entries: none, because every processing path stops at its first write.
+
+Steps (`batch-maintenance.js`, dry run by default): `fence-legacy` refuses unless locked under the id, while any batch
+document would violate the rule (queued: `requeue-queued`; in progress: the freeze; unstamped: lock again), or when
+another validator exists (never replaced). `unfence-legacy` removes only this lock's fence and restores the options
+recorded at install. `release` refuses while any validator is installed.
+
+Only images tested: the rollback image 1dcceb0. The rollback plan also names the #65 and #66 images as targets; the
+fence is image-agnostic (server-side) but they are not exercised here.
 
 ## 8. PROPOSAL B: financial reconciliation safeguards (for approval; not implemented)
 
