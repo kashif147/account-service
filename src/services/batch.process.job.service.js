@@ -14,7 +14,7 @@ import logger from "../config/logger.js";
 import { ensureLedgerIntegrity } from "./ledgerIntegrityGate.service.js";
 import { BATCH_VALIDATION_FAILED, findPostedTraces, legacyBatchLedgerEntries } from "./batch.validation.service.js";
 import { scheduleRecoveryOrFreeze } from "./batch.guardedRecovery.service.js";
-import { BatchMaintenanceError, MAINTENANCE_CODE, OUTCOME_UNCERTAIN_CODE, isStamped, isUncertainCommit, readMaintenanceState, registerRunsProbe, withBatchEntryGuard } from "./batch.maintenance.service.js";
+import { BatchMaintenanceError, MAINTENANCE_CODE, OUTCOME_UNCERTAIN_CODE, isStamped, isUncertainCommit, readMaintenanceStateAtBoundary, registerRunsProbe, withBatchEntryGuard } from "./batch.maintenance.service.js";
 import { MAINTENANCE_FENCE } from "../models/batch.detail.model.js";
 
 // Graceful shutdown (c2): the running batch stops at the next payment boundary (no transaction left open)
@@ -395,8 +395,9 @@ async function runBatchProcessingCounted(
   try {
     for (let i = 0; i < batchPayments.length; i += 1) {
       if (shutdownRequested) throw new BatchShutdownError();
-      // batch maintenance (uncached): stop at this boundary, no transaction open; a read failure also stops
-      if (!(await readMaintenanceState()).open) throw new BatchShutdownError("batch maintenance: stopped at a payment boundary");
+      // batch maintenance (uncached): stop at this boundary, no transaction open; an unreadable guard is read again
+      // (about 1 s) and still unreadable also stops
+      if (!(await readMaintenanceStateAtBoundary()).open) throw new BatchShutdownError("batch maintenance: stopped at a payment boundary");
       const payment = batchPayments[i];
       const out = await postBatchPaymentV2({ batch, claimId, payment, index: i, paymentDate });
       if (out.state === "posted") results.push({ index: i, paymentId: String(payment._id), docNo: out.docNo, replayed: out.replayed });

@@ -153,9 +153,18 @@ async function lockForFreeze() {
   }
   return lockId;
 }
-const unlock = async (lockId) => assert.equal((await maint.releaseLock({ lockId, by: "test" })).ok, true);
+const { reconcileBeforeRelease } = await import("../services/batch.releaseReconciliation.service.js");
+// proposal B: release after a recorded reconciliation; the tests' findings are reviewed by digest
+const unlock = async (lockId) => {
+  const r = await reconcileBeforeRelease({ lockId, by: "test", apply: true });
+  assert.equal(r.refused, undefined, JSON.stringify(r));
+  assert.equal((await maint.releaseLock({ lockId, by: "test", findingsReviewedBy: "test", findingsDigest: r.digest })).ok, true);
+};
+// receipts of the maintenance script go to a throwaway directory, never the repository
+const maintReceiptDir = fs.mkdtempSync(path.join(os.tmpdir(), "as-maint-receipt-"));
+const maintReceipts = () => fs.readdirSync(maintReceiptDir).map((f) => JSON.parse(fs.readFileSync(path.join(maintReceiptDir, f), "utf8")));
 const runMaint = (args) => {
-  const r = spawnSync(process.execPath, [path.join(repo, "scripts/batch-maintenance.js"), ...args], { cwd: repo, env: freezeEnv(), encoding: "utf8", timeout: 60000 });
+  const r = spawnSync(process.execPath, [path.join(repo, "scripts/batch-maintenance.js"), ...args], { cwd: repo, env: { ...freezeEnv(), BATCH_MAINTENANCE_RECEIPT_DIR: maintReceiptDir }, encoding: "utf8", timeout: 60000 });
   return { status: r.status, out: parseOut(r.stdout || ""), stderr: r.stderr || "" };
 };
 const rawSet = (b, set) => BatchDetail.collection.updateOne({ _id: b._id }, { $set: { ...set, updatedAt: new Date() } });
@@ -792,6 +801,47 @@ test("legacy fence preserves an existing validator: composed with it (both enfor
     assert.equal((await BatchDetail.updateOne({ _id: P._id, tenantId: TENANT }, { $set: { description: "after release" } })).matchedCount, 1);
   } finally {
     await clearValidator();
+    const m = await maint.readMaintenanceState();
+    if (m.state !== "open") await unlock(m.lockId);
+  }
+});
+
+test("receipts: every applied maintenance step that is done or incomplete writes one write-once, counts-only receipt; refusals and dry runs write none; an existing receipt path is refused before anything changes", async () => {
+  await settle();
+  const before = new Set(fs.readdirSync(maintReceiptDir));
+  const fresh = () => fs.readdirSync(maintReceiptDir).filter((f) => !before.has(f)).map((f) => JSON.parse(fs.readFileSync(path.join(maintReceiptDir, f), "utf8")));
+  const base = ["--expect-db=batch_rollback_compat_dev", "--by=test-operator"];
+  const Q = await newBatch({ amounts: [2300] });
+  await BatchDetail.updateOne({ _id: Q._id, tenantId: TENANT }, { $set: { batchStatus: "queued", queuedAt: new Date(), description: "member note: fictional" } });
+  const lockId = await lockForFreeze();
+  try {
+    // refused (no reason): no receipt; dry run: no receipt
+    assert.equal(runMaint(["requeue-queued", "--apply", ...base, `--lock-id=${lockId}`]).status, 3);
+    assert.equal(runMaint(["requeue-queued", ...base, `--lock-id=${lockId}`]).status, 0);
+    assert.equal(fresh().length, 0);
+    // applied: one receipt, counts only
+    assert.equal(runMaint(["requeue-queued", "--apply", ...base, `--lock-id=${lockId}`, "--reason=rollback"]).status, 0);
+    const [r1] = fresh();
+    assert.equal(r1.kind, "batch-maintenance");
+    assert.equal(r1.step, "requeue-queued");
+    assert.equal(r1.outcome, "done");
+    assert.equal(r1.lockId, lockId);
+    assert.equal(r1.result.returned, 1);
+    assert.doesNotMatch(JSON.stringify(r1), /fictional|member note/);
+    // an existing receipt path: refused (exit 2) before anything changes
+    const fixed = path.join(maintReceiptDir, "fixed.json");
+    fs.writeFileSync(fixed, "{}\n");
+    const g0 = (await maint.readMaintenanceState()).version;
+    const dup = runMaint(["reconcile", "--apply", ...base, `--lock-id=${lockId}`, `--receipt=${fixed}`]);
+    assert.equal(dup.status, 2, dup.stdout + dup.stderr);
+    assert.equal((await maint.readMaintenanceState()).version, g0);
+    assert.equal(fs.readFileSync(fixed, "utf8"), "{}\n");
+    // reconcile applied: a receipt with the digest
+    const rec = runMaint(["reconcile", "--apply", ...base, `--lock-id=${lockId}`]);
+    assert.ok([0, 4].includes(rec.status), rec.stdout + rec.stderr);
+    const r2 = fresh().find((x) => x.step === "reconcile");
+    assert.ok(r2 && r2.result.digest, JSON.stringify(r2));
+  } finally {
     const m = await maint.readMaintenanceState();
     if (m.state !== "open") await unlock(m.lockId);
   }

@@ -91,8 +91,9 @@ Not allowed: locked -> draining, a release by another lock id, any step without 
    run), then `--apply` (section 7b, a database configuration change).
 6. Run the earlier image. It does not know the lock; with the fence it creates, queues and claims nothing. Without the
    fence it still queues and processes work submitted to it (section 7, "not covered").
-7. Roll forward: start the current image, `unfence-legacy --apply`, then
-   `node scripts/batch-maintenance.js release --apply --expect-db=<db> --lock-id=<id> --by=<who>`. Until the release
+7. Roll forward: start the current image, `unfence-legacy --apply`, `reconcile --apply` (section 8; findings go
+   to finance), then `node scripts/batch-maintenance.js release --apply --expect-db=<db> --lock-id=<id> --by=<who>`
+   (with `--findings-reviewed-by` and `--findings-digest` when the reconciliation found something). Until the release
    the current code answers 503 on every batch write.
 
 `docs/design/BATCH_POSTING_ROLLBACK_PLAN.md` (on develop, not yet on this branch's base) still describes steps 3.1-3.2
@@ -249,17 +250,45 @@ recorded at install. `release` refuses while any validator is installed.
 Only images tested: the rollback image 1dcceb0. The rollback plan also names the #65 and #66 images as targets; the
 fence is image-agnostic (server-side) but they are not exercised here.
 
-## 8. PROPOSAL B: financial reconciliation safeguards (for approval; not implemented)
+## 8. Reconciliation before the release (proposal B, IMPLEMENTED in its own PR, owner direction 2026-12-31)
 
-1. **Before `release`:** for every protocol-2 batch in progress, run `checkBatchPostingIntegrity`. Release refuses
-   while any is inconsistent, and reports counts.
-2. **Attempt accounting:** a stop caused by maintenance or shutdown currently consumes one of the three guarded
-   attempts, like any interruption. Choose: keep (conservative), or do not count maintenance and shutdown stops,
-   recording them in `recoveryHistory` only.
-3. **Transient guard read failures:** a failure to read the guard at a payment boundary currently stops the batch
-   (fail closed), which consumes an attempt. Proposal: up to two re-reads within 1 s before stopping.
-4. **Receipts:** a counts-only, write-once receipt for every step (as the freeze script does).
-5. **No record changes:** no record is corrected, deleted or reversed by any step.
+Owner direction: mandatory financial reconciliation before releasing the maintenance lock.
+
+`batch-maintenance.js reconcile` (`src/services/batch.releaseReconciliation.service.js`; read only, `--apply` records
+the result on the guard). Refused unless locked under the id and while a legacy fence is installed. In the lock's
+window (since its draining -> locked transition) it counts, each finding blocking:
+
+| Finding | Meaning |
+|---|---|
+| `createdSince` | a batch created in the window (only something that ignored the lock can create one) |
+| `processingSince` | a batch now queued / processing / processed and changed in the window |
+| `notStamped` | a batch without this lock's stamp (written by something that ignored the lock) |
+| `batchLedgerSince` | a batch ledger entry (`batch-` docNo, any protocol) created in the window |
+| `postingStatesSince` | a protocol-2 posting state created in the window |
+| `requeuedTraced` | a batch this lock returned to pending (section 7) that now has posting traces |
+| `integrityProblems` | a protocol-2 batch with posting states whose `checkBatchPostingIntegrity` fails, not already frozen |
+| `unreadable` | a check that could not be made (fail closed) |
+
+Reported, not blocking: batches already frozen for reconciliation (finance's queue, unchanged).
+
+`release` of a locked guard requires a recorded reconciliation for this lock that is newer than every other guard
+change (a fence on and off makes it stale). A passing one releases; a failing one releases only with
+`--findings-reviewed-by=<who> --findings-digest=<digest>` matching those exact findings, recorded in the history. A
+drain never locked is released without one (nothing was stamped). No record is corrected, deleted or reversed.
+
+Also in this PR (2026-12-31, "complete the reconciliation and release safeguards"):
+
+- **Receipts:** every `batch-maintenance.js` step applied with `--apply` that is done or incomplete writes a
+  write-once, counts-only receipt (step, outcome, lock id, who, database name, time, the step's counts; keys that
+  could carry member data are dropped). `--receipt=<path>` or `$BATCH_MAINTENANCE_RECEIPT_DIR`; an existing path is
+  refused before anything changes; refusals and dry runs write none. The freeze already wrote one.
+- **Transient guard reads:** at a payment boundary an unreadable guard is read again up to twice (250 ms, 750 ms:
+  about 1 s; `BATCH_GUARD_REREAD_DELAYS_MS`) before the batch stops; draining / locked stop at once; still
+  unreadable stops (fail closed). Nothing is posted while it waits.
+- **Only the fence blocks reconcile / release:** a validator restored by `unfence-legacy` does not.
+
+Still for the owner to decide (unchanged): whether a stop caused by maintenance or shutdown consumes one of the three
+guarded attempts. Now it does (the conservative choice: a batch stopped repeatedly is frozen for finance).
 
 ## 9. PROPOSAL C: impact on outstanding broker messages (for approval; not implemented)
 

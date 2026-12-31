@@ -55,6 +55,28 @@ export async function readMaintenanceState() {
   }
 }
 
+/** Payment-boundary read (proposal B, owner 2026-12-31): an UNREADABLE guard is read again up to `rereads` times
+ * (BATCH_GUARD_REREAD_DELAYS_MS, default 250 and 750 ms: about 1 s in all) before the batch stops, so one transient
+ * read failure does not stop a batch (and use one of its recovery attempts). A guard read as draining or locked stops
+ * at once; still unreadable after the re-reads stops (fail closed). Nothing is posted while it waits. */
+export async function readMaintenanceStateAtBoundary({ delaysMs = boundaryRereadDelays(), sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+  let m = await readMaintenanceState();
+  const rereads = [];
+  for (const d of delaysMs) {
+    if (m.state !== "unreadable") break;
+    await sleep(d);
+    m = await readMaintenanceState();
+    rereads.push(m.state);
+  }
+  return rereads.length ? { ...m, rereads } : m;
+}
+
+function boundaryRereadDelays() {
+  const raw = process.env.BATCH_GUARD_REREAD_DELAYS_MS;
+  const parsed = raw ? raw.split(",").map((x) => Number(x.trim())).filter((n) => Number.isFinite(n) && n >= 0 && n <= 1000) : [];
+  return parsed.length ? parsed.slice(0, 2) : [250, 750];
+}
+
 // ---- in-flight batch work of this process (reported in the acknowledgement)
 let inFlightWrites = 0;
 let runsProbe = () => 0;
@@ -218,10 +240,19 @@ export async function stampAll(lockId) {
 
 /** Release (a separate, approved step): unstamp first, then -> open. Idempotent; a crash between the two
  * leaves the guard closed (nothing proceeds) and the step is run again. */
-export async function releaseLock({ lockId, by, reason }) {
+export async function releaseLock({ lockId, by, reason, findingsReviewedBy = null, findingsDigest = null }) {
   const m = await readMaintenanceState();
   if (m.state === "open") return { ok: true, state: "open", unstamped: 0, alreadyOpen: true };
   if (m.lockId !== lockId) return { ok: false, reason: `guard is held by lock ${m.lockId}, not ${lockId}` };
+  // proposal B: a locked guard is released only after a recorded, passing (or reviewed) financial reconciliation.
+  // A drain that never reached "locked" stamped and froze nothing: it can be abandoned without one.
+  let review = null;
+  if (m.state === "locked") {
+    const { releaseReconciliationGate } = await import("./batch.releaseReconciliation.service.js");
+    const gate = await releaseReconciliationGate({ lockId, findingsReviewedBy, findingsDigest });
+    if (!gate.ok) return { ok: false, reason: gate.reason };
+    review = gate.reviewed || null;
+  }
   // a legacy fence must be removed first: unstamping would violate it. A validator that is not a fence (one that
   // existed before, restored by unfence-legacy) does not block the release.
   const g0 = await BatchMaintenanceGuard.collection.findOne({ _id: MAINTENANCE_GUARD_ID }, { projection: { legacyFence: 1 } });
@@ -236,7 +267,7 @@ export async function releaseLock({ lockId, by, reason }) {
     {
       $set: { state: "open", lockId: null, since: new Date(), by: by || null, reason: reason || null, acks: {} },
       $inc: { version: 1 },
-      $push: { history: transitionEntry(m.state, "open", lockId, by, reason) },
+      $push: { history: { ...transitionEntry(m.state, "open", lockId, by, reason), ...(review ? { findingsReviewedBy: review.by, findingsDigest: review.digest } : {}) } },
     },
     { writeConcern: { w: "majority" } }
   );
