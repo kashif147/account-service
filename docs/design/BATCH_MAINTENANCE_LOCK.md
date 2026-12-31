@@ -141,9 +141,11 @@ in Compose, which is a container setting and is not to be changed at this stage.
 1. **Startup waits for the broker.** `bin/account-service.js` awaits the messaging middleware before it listens. With
    a configured but unreachable broker it retries 5 s × 10, so the HTTP server does not listen for about a minute
    (pre-existing).
-2. **Broker closure is tested only as a call path.** There is no broker in the test suite, so the event system's
-   shutdown and the amqplib close are evidenced as calls and log lines, not against a broker. A real closure needs
-   the isolated image test with a throwaway broker image already on the VM (separate approval).
+2. **Broker closure: tested against a throwaway broker, idle only.** The node:test suite has no broker. The isolated
+   image test with `--broker-image` (a local RabbitMQ on the internal network, generated credentials) shows the
+   service's connections (2) open before the stop, none after, each closed cleanly by the client after the
+   coordinator's `close-broker` step, and no abrupt close. Not covered: a stop while a consumer handler holds an
+   unacknowledged message (finding 3; proposal C).
 3. **Non-batch consumer handlers are not counted in the drain.** A message being handled when the channel closes is
    redelivered (at least once; pre-existing). See section 9 for a proposal.
 4. **A consumer-path run stopped by shutdown or maintenance still sends a completion event.** The event carries

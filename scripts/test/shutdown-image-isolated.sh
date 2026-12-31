@@ -18,18 +18,24 @@
 #     messaging), all capabilities dropped, no-new-privileges;
 #   - the run stops if the image contains any env-like file (names are printed, never contents);
 #   - only "[Shutdown]" / listening lines of the service log are kept; nothing is pulled.
+#   - --broker-image: a throwaway RabbitMQ on the same internal network, with a user and password generated for this
+#     run (never printed), so the broker close is tested for real: the service must hold a connection before the stop,
+#     none after it, and the broker must log a clean close (never "client unexpectedly closed TCP connection").
+#     Only those connection lines of the broker log are kept.
 #
 # Usage: shutdown-image-isolated.sh --image <image id> --mongo-image <local image ref> --out <evidence dir>
+#                                   [--broker-image <local rabbitmq image ref>]
 #                                   [--expect-container <name of the container whose stop settings apply>]
 set -eu
 
-IMAGE="" MONGO_IMAGE="" OUT="" EXPECT=""
+IMAGE="" MONGO_IMAGE="" OUT="" EXPECT="" BROKER_IMAGE=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --image) IMAGE="$2"; shift 2 ;;
     --mongo-image) MONGO_IMAGE="$2"; shift 2 ;;
     --out) OUT="$2"; shift 2 ;;
     --expect-container) EXPECT="$2"; shift 2 ;;
+    --broker-image) BROKER_IMAGE="$2"; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -60,6 +66,7 @@ NET="sdtest-$(date +%s)-$$"
 cleanup() {
   docker rm -f "$NET-svc" >/dev/null 2>&1 || true
   docker rm -f "$NET-mongo" >/dev/null 2>&1 || true
+  docker rm -f "$NET-broker" >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT INT TERM
@@ -78,19 +85,54 @@ until [ "$(docker exec "$NET-mongo" mongosh --quiet --eval 'db.hello().isWritabl
   i=$((i + 1)); [ $i -lt 60 ] || { echo "replica set not ready" >&2; exit 2; }; sleep 1
 done
 
-# the service with the image's own entrypoint and command; throwaway database only, no broker
+BROKER_ARGS=""
+if [ -n "$BROKER_IMAGE" ]; then
+  BROKER_ID=$(docker image inspect --format '{{.Id}}' "$BROKER_IMAGE") || { echo "broker image not present locally; pulling it needs approval" >&2; exit 2; }
+  echo "broker image: $BROKER_ID (throwaway, internal network)" | tee -a "$OUT/run.txt"
+  BU="sd$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
+  BP="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+  docker run -d --name "$NET-broker" --network "$NET" --tmpfs /var/lib/rabbitmq \
+    -e "RABBITMQ_DEFAULT_USER=$BU" -e "RABBITMQ_DEFAULT_PASS=$BP" "$BROKER_IMAGE" >/dev/null
+  i=0
+  # wait for the broker's own startup line: a CLI call as root before it would create the Erlang cookie as root
+  until docker logs "$NET-broker" 2>&1 | grep -q "Server startup complete"; do
+    i=$((i + 1)); [ $i -lt 90 ] || { echo "broker did not start: $(docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$NET-broker")" >&2; docker logs "$NET-broker" 2>&1 | grep -iE "error|crash|refus" | tail -3 | cut -c1-200 >&2; exit 2; }; sleep 1
+  done
+  BROKER_ARGS="amqp://$BU:$BP@$NET-broker:5672"
+fi
+broker_connections() { docker exec -u rabbitmq "$NET-broker" rabbitmqctl -q list_connections --no-table-headers name 2>/dev/null | grep -c . || true; }
+
+# the service with the image's own entrypoint and command; throwaway database (and broker, if given) only
 DBURL="mongodb://$NET-mongo:27017/account-shutdown-test?replicaSet=rs0"
-docker run -d --name "$NET-svc" --network "$NET" --cap-drop ALL --security-opt no-new-privileges \
-  --stop-timeout "$GRACE" \
-  -e NODE_ENV=production -e PORT=4000 -e LOG_ROOT=/tmp/ps-logs \
-  -e "MONGODB_URI=$DBURL" -e "MONGO_URI=$DBURL" \
-  "$IMAGE" >/dev/null
+if [ -n "$BROKER_ARGS" ]; then
+  docker run -d --name "$NET-svc" --network "$NET" --cap-drop ALL --security-opt no-new-privileges \
+    --stop-timeout "$GRACE" \
+    -e NODE_ENV=production -e PORT=4000 -e LOG_ROOT=/tmp/ps-logs \
+    -e "MONGODB_URI=$DBURL" -e "MONGO_URI=$DBURL" -e "RABBIT_URL=$BROKER_ARGS" -e "RABBITMQ_URL=$BROKER_ARGS" \
+    "$IMAGE" >/dev/null
+else
+  docker run -d --name "$NET-svc" --network "$NET" --cap-drop ALL --security-opt no-new-privileges \
+    --stop-timeout "$GRACE" \
+    -e NODE_ENV=production -e PORT=4000 -e LOG_ROOT=/tmp/ps-logs \
+    -e "MONGODB_URI=$DBURL" -e "MONGO_URI=$DBURL" \
+    "$IMAGE" >/dev/null
+fi
 i=0
 until docker logs "$NET-svc" 2>&1 | grep -q "API listening"; do
   i=$((i + 1)); [ $i -lt 120 ] || { echo "service did not listen" >&2; docker logs "$NET-svc" 2>&1 | grep -E "Shutdown|listening|Failed to start" | tail -5 >&2; exit 2; }; sleep 1
 done
 echo "processes before stop:" | tee -a "$OUT/run.txt"
 docker exec "$NET-svc" ps -o pid,ppid,comm 2>/dev/null | tee -a "$OUT/run.txt" || echo "(ps not available)" | tee -a "$OUT/run.txt"
+BROKER_OK=true
+if [ -n "$BROKER_IMAGE" ]; then
+  i=0
+  until [ "$(broker_connections)" -gt 0 ]; do
+    i=$((i + 1)); [ $i -lt 60 ] || break; sleep 1
+  done
+  BEFORE=$(broker_connections)
+  echo "broker connections before stop: $BEFORE" | tee -a "$OUT/run.txt"
+  [ "$BEFORE" -gt 0 ] || BROKER_OK=false
+fi
 
 T0=$(date +%s)
 docker stop --time "$GRACE" "$NET-svc" >/dev/null
@@ -100,8 +142,18 @@ docker logs "$NET-svc" 2>&1 | grep -E "\[Shutdown\]|API listening" > "$OUT/servi
 STEPS=$(grep -oE "\[Shutdown\] step [a-z-]+" "$OUT/service-shutdown.log" | sed 's/.*step //' | tr '\n' ' ')
 echo "stop took: $((T1 - T0))s (grace ${GRACE}s); exit code: $CODE" | tee -a "$OUT/run.txt"
 echo "coordinator steps: $STEPS" | tee -a "$OUT/run.txt"
+if [ -n "$BROKER_IMAGE" ]; then
+  sleep 2
+  AFTER=$(broker_connections)
+  docker logs "$NET-broker" 2>&1 | grep -E "accepting AMQP connection|closing AMQP connection|unexpectedly closed TCP connection|client unexpectedly" | sed -E "s/user: '[^']*'/user: (generated)/g" > "$OUT/broker-connections.log" || true
+  ACCEPTED=$(grep -c "accepting AMQP connection" "$OUT/broker-connections.log" || true)
+  CLEAN=$(grep -c "closing AMQP connection" "$OUT/broker-connections.log" || true)
+  ABRUPT=$(grep -c "unexpectedly" "$OUT/broker-connections.log" || true)
+  echo "broker connections after stop: $AFTER; accepted: $ACCEPTED; clean closes: $CLEAN; abrupt closes: $ABRUPT" | tee -a "$OUT/run.txt"
+  [ "$AFTER" = "0" ] && [ "$CLEAN" -gt 0 ] && [ "$CLEAN" = "$ACCEPTED" ] && [ "$ABRUPT" = "0" ] || BROKER_OK=false
+fi
 EXPECTED="stop-accepting stop-schedulers drain drained stop-relay close-broker close-database exit "
-if [ "$CODE" = "0" ] && [ "$STEPS" = "$EXPECTED" ] && [ $((T1 - T0)) -lt "$GRACE" ]; then
+if [ "$CODE" = "0" ] && [ "$STEPS" = "$EXPECTED" ] && [ $((T1 - T0)) -lt "$GRACE" ] && [ "$BROKER_OK" = true ]; then
   echo "verdict: PASS (SIGTERM reached node through the image's entry point; coordinator completed inside the grace period)" | tee -a "$OUT/run.txt"
   exit 0
 fi
