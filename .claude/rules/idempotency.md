@@ -172,7 +172,10 @@ open) with `begin` (open -> draining), `lock` (needs every acknowledging instanc
 `--service-down-confirmed`, AND no progress inside the lease / import in progress in the database; stamps every
 batch `maintenanceLockId`) and `release` (a locked guard only after `reconcile --apply` recorded a reconciliation
 newer than every other guard change: passing, or failing with `--findings-reviewed-by` and the exact
-`--findings-digest`; then unstamp, then open; proposal B, `services/batch.releaseReconciliation.service.js`). Creation, queueing and every claim are guarded
+`--findings-digest`; then unstamp, then open; proposal B, `services/batch.releaseReconciliation.service.js`). Every
+applied step writes a write-once, counts-only receipt (`--receipt` / `$BATCH_MAINTENANCE_RECEIPT_DIR`). At a payment
+boundary an unreadable guard is read again up to twice (about 1 s, `BATCH_GUARD_REREAD_DELAYS_MS`) before the batch
+stops. Creation, queueing and every claim are guarded
 entries (one transaction whose first write is a conditional upsert of the guard), so none commits after `begin`;
 every BatchDetail write carries `maintenanceLockId: null` in its filter (schema middleware; `bulkWrite` /
 `insertMany` refused; a new batch only inside the guard: tests seed through `helpers/seedBatchDetail.mjs`). Write

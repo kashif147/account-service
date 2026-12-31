@@ -160,8 +160,11 @@ const unlock = async (lockId) => {
   assert.equal(r.refused, undefined, JSON.stringify(r));
   assert.equal((await maint.releaseLock({ lockId, by: "test", findingsReviewedBy: "test", findingsDigest: r.digest })).ok, true);
 };
+// receipts of the maintenance script go to a throwaway directory, never the repository
+const maintReceiptDir = fs.mkdtempSync(path.join(os.tmpdir(), "as-maint-receipt-"));
+const maintReceipts = () => fs.readdirSync(maintReceiptDir).map((f) => JSON.parse(fs.readFileSync(path.join(maintReceiptDir, f), "utf8")));
 const runMaint = (args) => {
-  const r = spawnSync(process.execPath, [path.join(repo, "scripts/batch-maintenance.js"), ...args], { cwd: repo, env: freezeEnv(), encoding: "utf8", timeout: 60000 });
+  const r = spawnSync(process.execPath, [path.join(repo, "scripts/batch-maintenance.js"), ...args], { cwd: repo, env: { ...freezeEnv(), BATCH_MAINTENANCE_RECEIPT_DIR: maintReceiptDir }, encoding: "utf8", timeout: 60000 });
   return { status: r.status, out: parseOut(r.stdout || ""), stderr: r.stderr || "" };
 };
 const rawSet = (b, set) => BatchDetail.collection.updateOne({ _id: b._id }, { $set: { ...set, updatedAt: new Date() } });
@@ -726,4 +729,120 @@ test("legacy fence: with the validator installed the rollback image creates, que
   await unlock(lockId);
   // after the release the current code writes again
   assert.equal((await BatchDetail.updateOne({ _id: P._id, tenantId: TENANT }, { $set: { description: "after release" } })).matchedCount, 1);
+});
+
+test("legacy fence preserves an existing validator: composed with it (both enforced), restored exactly at removal; refused, nothing changed, when the existing one is warn / moderate or already violated; the release is not blocked by a restored validator", async () => {
+  await settle();
+  const { EJSON } = mongoose.mongo.BSON;
+  const P = await newBatch({ amounts: [2100] });
+  const base = ["--expect-db=batch_rollback_compat_dev", "--by=test-operator"];
+  const coll = () => mongoose.connection.db.listCollections({ name: "batchdetails" }).toArray().then((x) => x[0]?.options || {});
+  const ej = (v) => EJSON.stringify(v ?? null, { relaxed: false });
+  // an existing rule (fictional): tenantId required, and no description matching /forbidden/i (a regex: EJSON round trip)
+  const existing = { $and: [{ $jsonSchema: { bsonType: "object", required: ["tenantId"] } }, { description: { $not: /forbidden/i } }] };
+  const setExisting = (level, action) => mongoose.connection.db.command({ collMod: "batchdetails", validator: existing, validationLevel: level, validationAction: action });
+  const clearValidator = () => mongoose.connection.db.command({ collMod: "batchdetails", validator: {}, validationLevel: "strict", validationAction: "error" });
+  const lockId = await lockForFreeze();
+  try {
+    // weaker enforcement than the fence needs: refused, nothing changed
+    for (const [level, action] of [["strict", "warn"], ["moderate", "error"]]) {
+      await setExisting(level, action);
+      const r = runMaint(["fence-legacy", "--apply", ...base, `--lock-id=${lockId}`]);
+      assert.equal(r.status, 3, r.stdout + r.stderr);
+      const o = await coll();
+      assert.equal(ej(o.validator), ej(existing));
+      assert.deepEqual([o.validationLevel, o.validationAction], [level, action]);
+    }
+    // a document already violating the existing rule: refused (strict enforcement would newly block its updates)
+    await clearValidator();
+    await BatchDetail.collection.updateOne({ _id: P._id }, { $set: { description: "Forbidden word" } });
+    await setExisting("strict", "error");
+    const v = runMaint(["fence-legacy", "--apply", ...base, `--lock-id=${lockId}`]);
+    assert.equal(v.status, 3, v.stdout + v.stderr);
+    assert.match(v.stdout + v.stderr, /already violate the existing validator/);
+    await clearValidator();
+    await BatchDetail.collection.updateOne({ _id: P._id }, { $unset: { description: "" } });
+    await setExisting("strict", "error");
+
+    // strict/error existing validator: composed
+    const dry = runMaint(["fence-legacy", ...base, `--lock-id=${lockId}`]);
+    assert.equal(dry.status, 0, dry.stdout + dry.stderr);
+    assert.equal(ej((await coll()).validator), ej(existing), "dry run changes nothing");
+    const on = runMaint(["fence-legacy", "--apply", ...base, `--lock-id=${lockId}`]);
+    assert.equal(on.status, 0, on.stdout + on.stderr);
+    assert.equal(on.out.result.preservedExisting, true);
+    assert.equal(on.out.legacyFence.isFence, true);
+    const fenced = (await coll()).validator;
+    assert.equal(ej(fenced.$and[0]), ej(existing), "the existing rule is kept as is");
+    // both enforced: the existing rule, and the fence (case-insensitive statuses)
+    await assert.rejects(BatchDetail.collection.updateOne({ _id: P._id }, { $set: { description: "forbidden" } }), (e) => e.code === 121);
+    await assert.rejects(BatchDetail.collection.updateOne({ _id: P._id }, { $unset: { tenantId: "" } }), (e) => e.code === 121);
+    for (const s of ["queued", "Queued", "PROCESSING", "processing_in_progress"]) {
+      await assert.rejects(BatchDetail.collection.updateOne({ _id: P._id }, { $set: { batchStatus: s } }), (e) => e.code === 121, s);
+    }
+    await assert.rejects(rawNewBatch(), (e) => e.code === 121);
+    // not restricted: ordinary edits of a pending batch, a soft delete, statuses outside the fence
+    assert.equal((await BatchDetail.collection.updateOne({ _id: P._id }, { $set: { description: "fine" } })).modifiedCount, 1);
+    assert.equal((await BatchDetail.collection.updateOne({ _id: P._id }, { $set: { isDeleted: true } })).modifiedCount, 1);
+    assert.equal((await BatchDetail.collection.updateOne({ _id: P._id }, { $set: { isDeleted: false, batchStatus: "Pending" } })).modifiedCount, 1);
+    assert.equal((await BatchDetail.collection.updateOne({ _id: P._id }, { $set: { batchStatus: "pending" } })).modifiedCount, 1);
+
+    // removal restores the existing validator and its options exactly
+    const off = runMaint(["unfence-legacy", "--apply", ...base, `--lock-id=${lockId}`]);
+    assert.equal(off.status, 0, off.stdout + off.stderr);
+    assert.equal(off.out.result.restoredExisting, true);
+    const o = await coll();
+    assert.equal(ej(o.validator), ej(existing));
+    assert.deepEqual([o.validationLevel, o.validationAction], ["strict", "error"]);
+    // the release is not blocked by a validator that is not the fence
+    await unlock(lockId);
+    // the existing rule still applies; the fence's does not
+    await assert.rejects(BatchDetail.collection.updateOne({ _id: P._id }, { $set: { description: "forbidden" } }), (e) => e.code === 121);
+    assert.equal((await BatchDetail.updateOne({ _id: P._id, tenantId: TENANT }, { $set: { description: "after release" } })).matchedCount, 1);
+  } finally {
+    await clearValidator();
+    const m = await maint.readMaintenanceState();
+    if (m.state !== "open") await unlock(m.lockId);
+  }
+});
+
+test("receipts: every applied maintenance step that is done or incomplete writes one write-once, counts-only receipt; refusals and dry runs write none; an existing receipt path is refused before anything changes", async () => {
+  await settle();
+  const before = new Set(fs.readdirSync(maintReceiptDir));
+  const fresh = () => fs.readdirSync(maintReceiptDir).filter((f) => !before.has(f)).map((f) => JSON.parse(fs.readFileSync(path.join(maintReceiptDir, f), "utf8")));
+  const base = ["--expect-db=batch_rollback_compat_dev", "--by=test-operator"];
+  const Q = await newBatch({ amounts: [2300] });
+  await BatchDetail.updateOne({ _id: Q._id, tenantId: TENANT }, { $set: { batchStatus: "queued", queuedAt: new Date(), description: "member note: fictional" } });
+  const lockId = await lockForFreeze();
+  try {
+    // refused (no reason): no receipt; dry run: no receipt
+    assert.equal(runMaint(["requeue-queued", "--apply", ...base, `--lock-id=${lockId}`]).status, 3);
+    assert.equal(runMaint(["requeue-queued", ...base, `--lock-id=${lockId}`]).status, 0);
+    assert.equal(fresh().length, 0);
+    // applied: one receipt, counts only
+    assert.equal(runMaint(["requeue-queued", "--apply", ...base, `--lock-id=${lockId}`, "--reason=rollback"]).status, 0);
+    const [r1] = fresh();
+    assert.equal(r1.kind, "batch-maintenance");
+    assert.equal(r1.step, "requeue-queued");
+    assert.equal(r1.outcome, "done");
+    assert.equal(r1.lockId, lockId);
+    assert.equal(r1.result.returned, 1);
+    assert.doesNotMatch(JSON.stringify(r1), /fictional|member note/);
+    // an existing receipt path: refused (exit 2) before anything changes
+    const fixed = path.join(maintReceiptDir, "fixed.json");
+    fs.writeFileSync(fixed, "{}\n");
+    const g0 = (await maint.readMaintenanceState()).version;
+    const dup = runMaint(["reconcile", "--apply", ...base, `--lock-id=${lockId}`, `--receipt=${fixed}`]);
+    assert.equal(dup.status, 2, dup.stdout + dup.stderr);
+    assert.equal((await maint.readMaintenanceState()).version, g0);
+    assert.equal(fs.readFileSync(fixed, "utf8"), "{}\n");
+    // reconcile applied: a receipt with the digest
+    const rec = runMaint(["reconcile", "--apply", ...base, `--lock-id=${lockId}`]);
+    assert.ok([0, 4].includes(rec.status), rec.stdout + rec.stderr);
+    const r2 = fresh().find((x) => x.step === "reconcile");
+    assert.ok(r2 && r2.result.digest, JSON.stringify(r2));
+  } finally {
+    const m = await maint.readMaintenanceState();
+    if (m.state !== "open") await unlock(m.lockId);
+  }
 });

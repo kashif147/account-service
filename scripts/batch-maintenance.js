@@ -36,7 +36,15 @@
  * data). Connects with a plain connection (autoIndex off, never connectDB): it creates no index; the guard
  * document is created by "begin" (or by the service's first guarded entry), in the batchMaintenanceGuards
  * collection. Exit: 0 done, 2 error, 3 refused (nothing changed), 4 incomplete (requeue-queued: some batches stay queued; reconcile: findings recorded).
+ *
+ * Receipts (proposal B, owner 2026-12-31): every step run with --apply that is done (0) or incomplete (4) writes a
+ * write-once, counts-only receipt (step, outcome, lock id, by, database name, time, the step's counts; never member
+ * data) to --receipt=<path>, else to $BATCH_MAINTENANCE_RECEIPT_DIR (default: the current directory) as
+ * batch-maintenance-<step>-<lock id>-<time>.json. An existing receipt path is refused before anything changes. A
+ * refused step (3) changed nothing and writes none; dry runs and status write none.
  */
+import fs from "node:fs";
+import path from "node:path";
 import dotenvFlow from "dotenv-flow";
 import mongoose from "mongoose";
 import { assertMigrationTarget } from "./lib/migrationTargetGuard.js";
@@ -67,6 +75,10 @@ async function main() {
   if (step !== "status" && !apply && !dryRunnable) throw new Error(`${step} changes state: it needs --apply (and --expect-db)`);
   const lockId = arg("lock-id");
   if (step !== "status" && !/^[A-Za-z0-9._:-]{8,64}$/.test(lockId)) throw new Error("--lock-id=<8-64 of [A-Za-z0-9._:-]> required");
+  const receiptFile = apply && step !== "status"
+    ? arg("receipt") || path.resolve(process.env.BATCH_MAINTENANCE_RECEIPT_DIR || ".", `batch-maintenance-${step}-${lockId}-${new Date().toISOString().replace(/[:.]/g, "-")}.json`)
+    : null;
+  if (receiptFile && fs.existsSync(receiptFile)) throw new Error(`receipt ${receiptFile} already exists; nothing changed`);
   const uri = process.env.MONGODB_URI || process.env.MONGO_URI;
   if (!uri) throw new Error("MONGODB_URI / MONGO_URI is not set");
   await mongoose.connect(uri, { autoIndex: false, autoCreate: false, serverSelectionTimeoutMS: 10000 });
@@ -95,6 +107,11 @@ async function main() {
     const acks = Object.values(m.acks || {}).map((a) => ({ at: a.at, lockId: a.lockId, running: a.running }));
     const out = { database: db, step, result: result || null, state: m.state, lockId: m.lockId, acks, activity: await databaseActivity(), legacyFence: await legacyFenceStatus() };
     console.log(JSON.stringify(out, null, 2));
+    if (receiptFile && result && (result.ok === true || result.incomplete)) {
+      const receipt = { kind: "batch-maintenance", step, outcome: result.incomplete ? "incomplete" : "done", database: db, lockId, by, at: new Date().toISOString(), result: countsOnly(result), state: m.state };
+      fs.writeFileSync(receiptFile, `${JSON.stringify(receipt, null, 2)}\n`, { flag: "wx" });
+      console.log(`[batch-maintenance] receipt written: ${receiptFile}`);
+    }
     if (result?.incomplete) {
       console.error(`[batch-maintenance] INCOMPLETE: ${result.incomplete}`);
       process.exitCode = 4;
@@ -105,6 +122,21 @@ async function main() {
   } finally {
     await mongoose.disconnect();
   }
+}
+
+/** The receipt keeps numbers, booleans, states, codes, ids and digests: no free text from records, no member data. */
+function countsOnly(v, depth = 0) {
+  if (v == null || typeof v === "number" || typeof v === "boolean") return v;
+  if (typeof v === "string") return v.length <= 200 ? v : `${v.slice(0, 200)}...`;
+  if (v instanceof Date) return v.toISOString();
+  if (depth > 3) return "(nested)";
+  if (Array.isArray(v)) return v.slice(0, 50).map((x) => countsOnly(x, depth + 1));
+  if (typeof v === "object") {
+    const out = {};
+    for (const [k, x] of Object.entries(v)) if (!/member|name|email|iban|bic|payer|description/i.test(k)) out[k] = countsOnly(x, depth + 1);
+    return out;
+  }
+  return String(v);
 }
 
 main().catch((err) => {

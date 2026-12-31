@@ -204,7 +204,17 @@ needs the legacy fence (section 7b, a database configuration change) or a gatewa
 **A database configuration change** (`collMod` on `batchdetails`), in its own PR. Installed only by the maintenance
 procedure while the lock is held, never by the service (no start, `connectDB` or index path touches it). Applying it
 on any environment needs its own approval, and the D-IDX before/after record of collections will show the collection
-option while it is installed.
+option while it is installed. The BW-1 maintenance workstream records collection options in its account inventory:
+a fence applied without its pins being taken again makes its pre-stop check hold, so any approved application is
+coordinated with that workstream first and its DEV / UAT pins are re-taken.
+
+**An existing validator is preserved.** The fence is installed as `{ $and: [existing, fence] }`, so every existing
+rule keeps applying; the existing validator (stored as canonical Extended JSON, so regexes and BSON types survive) and
+its `validationLevel` / `validationAction` are restored exactly by `unfence-legacy`. The composition is exact only
+for an existing validator enforced as strict / error, which is what the fence needs: with `moderate` or `warn`, or
+when a document already violates the existing rule, strict enforcement would newly refuse writes the existing
+setting allows, so `fence-legacy` refuses and changes nothing. `release` is blocked only by the fence, not by a
+restored validator. Fenced statuses are matched case-insensitively.
 
 Why a validator: the rollback image knows neither the guard nor the stamp, and every document state it refuses
 somewhere it claims elsewhere (or it queues statuses it does not know). A validator is enforced by the server on every
@@ -258,9 +268,19 @@ change (a fence on and off makes it stale). A passing one releases; a failing on
 `--findings-reviewed-by=<who> --findings-digest=<digest>` matching those exact findings, recorded in the history. A
 drain never locked is released without one (nothing was stamped). No record is corrected, deleted or reversed.
 
-Not decided here (from the earlier proposal list, still open for the owner): whether a stop caused by maintenance or
-shutdown consumes one of the three guarded attempts (now: it does), and up to two re-reads of an unreadable guard
-before a batch stops.
+Also in this PR (2026-12-31, "complete the reconciliation and release safeguards"):
+
+- **Receipts:** every `batch-maintenance.js` step applied with `--apply` that is done or incomplete writes a
+  write-once, counts-only receipt (step, outcome, lock id, who, database name, time, the step's counts; keys that
+  could carry member data are dropped). `--receipt=<path>` or `$BATCH_MAINTENANCE_RECEIPT_DIR`; an existing path is
+  refused before anything changes; refusals and dry runs write none. The freeze already wrote one.
+- **Transient guard reads:** at a payment boundary an unreadable guard is read again up to twice (250 ms, 750 ms:
+  about 1 s; `BATCH_GUARD_REREAD_DELAYS_MS`) before the batch stops; draining / locked stop at once; still
+  unreadable stops (fail closed). Nothing is posted while it waits.
+- **Only the fence blocks reconcile / release:** a validator restored by `unfence-legacy` does not.
+
+Still for the owner to decide (unchanged): whether a stop caused by maintenance or shutdown consumes one of the three
+guarded attempts. Now it does (the conservative choice: a batch stopped repeatedly is frozen for finance).
 
 ## 9. PROPOSAL C: impact on outstanding broker messages (for approval; not implemented)
 

@@ -44,9 +44,11 @@ export async function reconcileBeforeRelease({ lockId, by, apply = false, now = 
   if (!(lockId && m.state === "locked" && m.lockId === lockId)) {
     return { ok: false, refused: `batch maintenance is not locked under ${lockId || "(no --lock-id)"} (state ${m.state})` };
   }
+  // only the legacy fence blocks (a validator that existed before it, restored by unfence-legacy, does not)
   const [info] = await mongoose.connection.db.listCollections({ name: BatchDetail.collection.collectionName }).toArray();
-  if (info?.options?.validator && Object.keys(info.options.validator).length) {
-    return { ok: false, refused: "a validator (legacy fence) is installed on batchdetails: remove it first (unfence-legacy)" };
+  const fenceRecorded = await BatchMaintenanceGuard.collection.findOne({ _id: MAINTENANCE_GUARD_ID, legacyFence: { $exists: true } }, { projection: { _id: 1 } });
+  if (fenceRecorded || JSON.stringify(info?.options?.validator ?? null).includes('"maintenanceLockId"')) {
+    return { ok: false, refused: "the legacy fence is installed on batchdetails: remove it first (unfence-legacy)" };
   }
   const since = await lockedAt(lockId);
   if (!since) return { ok: false, refused: "no lock time recorded for this lock id" };

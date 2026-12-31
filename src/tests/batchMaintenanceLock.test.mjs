@@ -540,7 +540,7 @@ test("proposal B: a locked guard is released only after a recorded reconciliatio
   assert.equal(pass.ok, true);
   // a guard change after it (fence on and off): stale, refused until reconciled again
   assert.equal((await fenceLegacy({ lockId, by: "test", apply: true })).ok, true);
-  assert.match((await reconcileBeforeRelease({ lockId, by: "test", apply: true })).refused, /validator/, "refused while fenced");
+  assert.match((await reconcileBeforeRelease({ lockId, by: "test", apply: true })).refused, /legacy fence is installed/, "refused while fenced");
   assert.equal((await unfenceLegacy({ lockId, by: "test", apply: true })).ok, true);
   r = await maint.releaseLock({ lockId, by: "test" });
   assert.equal(r.ok, false);
@@ -565,6 +565,64 @@ test("proposal B: a locked guard is released only after a recorded reconciliatio
   assert.equal(last.to, "open");
   assert.equal(last.findingsReviewedBy, "fictional-finance");
   assert.equal(last.findingsDigest, fail.digest);
+});
+
+test("proposal B: an unreadable guard at a payment boundary is read again (about 1 s) before the batch stops: a transient failure does not stop it; a persistent one stops it (fail closed); draining stops at once without re-reads", async () => {
+  await openAgain();
+  process.env.BATCH_GUARD_REREAD_DELAYS_MS = "10,10";
+  const realFindOne = BatchMaintenanceGuard.collection.findOne;
+  let failures = 0;
+  BatchMaintenanceGuard.collection.findOne = function (...a) {
+    if (failures > 0) { failures -= 1; return Promise.reject(new Error("fictional transient read failure")); }
+    return realFindOne.apply(this, a);
+  };
+  try {
+    // unit: transient, persistent, draining
+    failures = 1;
+    let m = await maint.readMaintenanceStateAtBoundary();
+    assert.equal(m.open, true);
+    assert.deepEqual(m.rereads, ["open"]);
+    failures = 5;
+    const slept = [];
+    m = await maint.readMaintenanceStateAtBoundary({ delaysMs: [250, 750], sleep: async (ms) => slept.push(ms) });
+    assert.equal(m.open, false);
+    assert.deepEqual(m.rereads, ["unreadable", "unreadable"]);
+    assert.deepEqual(slept, [250, 750], "about 1 s in all");
+    failures = 0;
+    const lockId = nextLock();
+    await maint.beginDrain({ lockId, by: "test" });
+    slept.length = 0;
+    m = await maint.readMaintenanceStateAtBoundary({ sleep: async (ms) => slept.push(ms) });
+    assert.equal(m.state, "draining");
+    assert.equal(m.rereads, undefined);
+    assert.equal(slept.length, 0);
+    await releaseReconciled(lockId);
+
+    // the job: one transient failure at the second payment's boundary; the batch completes, every payment once
+    const b = await newBatch({ amounts: [1100, 1200, 1300] });
+    const realCreate = GL.create;
+    let n = 0;
+    GL.create = async (...x) => { const out = await realCreate(...x); n += 1; if (n === 1) failures = 1; return out; };
+    let run;
+    try { run = await job.runBatchProcessing(String(b._id), TENANT, {}); } finally { GL.create = realCreate; }
+    assert.equal(run.success, true, JSON.stringify(run));
+    assert.equal((await raw(b)).batchStatus, "processed");
+    await assertStatesMatchLedger(b, 3);
+    assert.equal(await glOf(b), 3);
+
+    // persistent: stops at the boundary after the re-reads (a recovery attempt, nothing posted past it)
+    const c = await newBatch({ amounts: [1400, 1500] });
+    n = 0;
+    GL.create = async (...x) => { const out = await realCreate(...x); n += 1; if (n === 1) failures = 1000; return out; };
+    try { run = await job.runBatchProcessing(String(c._id), TENANT, {}); } finally { GL.create = realCreate; failures = 0; }
+    assert.equal(run.recoveryScheduled, true, JSON.stringify(run));
+    assert.equal(await noOpenTransactions(), true);
+    assert.equal(await glOf(c), 1);
+  } finally {
+    BatchMaintenanceGuard.collection.findOne = realFindOne;
+    delete process.env.BATCH_GUARD_REREAD_DELAYS_MS;
+    failures = 0;
+  }
 });
 
 test("restart: a freshly started process respects the lock held in the database (its cron claims nothing), and processes the batch once the lock is released", async () => {
