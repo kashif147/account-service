@@ -92,6 +92,11 @@ const BatchDetailSchema = new mongoose.Schema(
     recoveryState: { type: String, default: null },
     recoveryNotBefore: { type: Date, default: null },
     recoveryLastReason: { type: String, default: null },
+    // what the pending retry resumes from (owner 2026-12-31): "interruption" (counts as an attempt when it
+    // begins) or "maintenance" (a batch maintenance stop at a payment boundary: never counts)
+    recoveryKind: { type: String, default: null },
+    // batch maintenance stops of this batch's processing, counted apart from recoveryAttempts
+    maintenanceDeferrals: { type: Number, default: 0 },
     recoveryHistory: {
       type: [{ _id: false, at: Date, attempt: Number, cause: String, outcome: String }],
       default: [],

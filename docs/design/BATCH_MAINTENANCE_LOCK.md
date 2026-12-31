@@ -211,3 +211,23 @@ under the old protocol (random docNo, no per-payment key). Options:
   rabbitmq-middleware (its own repository, separate approval).
 - **Proposal:** for finding 6.4, map a consumer-path result with `recoveryScheduled` to no completion event, as the
   cron path does.
+
+## 10. Recovery attempts and maintenance deferrals (owner direction 2026-12-31)
+
+A maintenance deferral must not consume one of the three recovery attempts; an attempt counts only when actual batch
+recovery begins; deferrals are recorded separately; no repeated recovery scheduling while the lock is active.
+
+- `recoveryAttempts` = retries that began. It is incremented in the retry's claim itself (one compare-and-set, inside
+  the guarded entry), never at scheduling. After the third retry began, a further interruption freezes the batch
+  (`BATCH_RECOVERY_EXHAUSTED`): still at most three automatic retries.
+- A run that stops at a payment boundary because maintenance began (guard draining or locked) records a maintenance
+  deferral: `recoveryKind: "maintenance"`, `maintenanceDeferrals` + 1, history `deferred:maintenance` with the attempt
+  count unchanged, `recoveryNotBefore` = now. It is reconciled with the ledger first, like any retry, and is never
+  frozen for exhausted attempts. Its resume is a guarded claim (it begins only after the release) and counts nothing
+  (history `resumed:maintenance`). The completion event is not sent (code `BATCH_MAINTENANCE`, as for a deferred
+  claim). A guard that cannot be read at the boundary still stops the run, as an interruption (the state is unknown).
+- While maintenance is not open, `recoverInterruptedBatches` returns at once (the cron tick also skips it), and a
+  pending retry is never re-classified, so recovery is scheduled at most once per interruption.
+- Tests: `batchMaintenanceLock.test.mjs` (drain; a stop during the third retry; no scheduling while draining or locked)
+  and the updated assertions in `batchGuardedRecovery.test.mjs` / `batchCreateDuplicate.test.mjs` (an attempt
+  counted when the retry begins).

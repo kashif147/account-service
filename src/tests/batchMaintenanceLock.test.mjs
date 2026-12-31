@@ -38,6 +38,7 @@ const maint = await import("../services/batch.maintenance.service.js");
 const job = await import("../services/batch.process.job.service.js");
 const rec = await import("../services/batch.guardedRecovery.service.js");
 const cron = await import("../services/batch.processing.cron.service.js");
+const leaseRecovery = await import("../services/batch.recovery.service.js");
 const ctl = await import("../controllers/batch.detail.controller.js");
 const coord = await import("../services/shutdown.coordinator.js");
 const { publisher } = await import("../rabbitMQ/index.js");
@@ -347,13 +348,20 @@ test("drain: a running batch stops at its next payment boundary (no transaction 
   assert.equal(ackWhileRunning, true, "acknowledged as running");
   assert.equal(lockWhileRunning.ok, false, "no lock while it runs");
   assert.match(lockWhileRunning.reason, /still running/);
-  assert.equal(run.recoveryScheduled, true, JSON.stringify(run));
-  assert.match(run.message, /batch maintenance/);
+  // a maintenance deferral, not an interruption (owner 2026-12-31): no attempt spent, counted apart
+  assert.equal(run.maintenanceDeferred, true, JSON.stringify(run));
+  assert.equal(run.code, "BATCH_MAINTENANCE");
+  assert.match(run.message, /batch maintenance \(draining\)/);
   assert.equal(await noOpenTransactions(), true);
   await assertStatesMatchLedger(b, 2);
   const w = await raw(b);
   assert.equal(w.batchStatus, "processing_in_progress");
   assert.equal(w.recoveryState, "pending");
+  assert.equal(w.recoveryKind, "maintenance");
+  assert.equal(w.recoveryAttempts || 0, 0, "no recovery attempt spent");
+  assert.equal(w.maintenanceDeferrals, 1);
+  assert.deepEqual(w.recoveryHistory.map((h) => h.outcome), ["deferred:maintenance"]);
+  assert.ok(w.recoveryNotBefore <= new Date(), "due at once: it waits only for the release");
   // the retry is due but not claimed while maintenance holds
   await makeDue(b);
   await cron.tick();
@@ -369,8 +377,109 @@ test("drain: a running batch stops at its next payment boundary (no transaction 
   await maint.releaseLock({ lockId, by: "test" });
   await makeDue(b);
   await cron.tick();
-  assert.equal((await raw(b)).batchStatus, "processed");
+  const done = await raw(b);
+  assert.equal(done.batchStatus, "processed");
+  assert.equal(done.recoveryAttempts || 0, 0, "resuming after maintenance spends no attempt");
+  assert.equal(done.maintenanceDeferrals, 1);
+  assert.deepEqual(done.recoveryHistory.map((h) => h.outcome), ["deferred:maintenance", "resumed:maintenance"]);
   await assertStatesMatchLedger(b, 5);
+});
+
+// recovery-attempt accounting (owner 2026-12-31): a maintenance deferral never consumes one of the three attempts;
+// an attempt is counted only when a retry actually begins
+const netError = () => { const e = new Error("connection reset"); e.name = "MongoNetworkError"; return e; };
+async function drainLockRelease(lockId) {
+  await cron.tick(); // acknowledges "not running"
+  const locked = await maint.lockAfterDrain({ lockId, by: "test" });
+  assert.equal(locked.ok, true, JSON.stringify(locked));
+  await maint.releaseLock({ lockId, by: "test" });
+}
+
+test("attempts: a batch stopped by maintenance during its third retry is not frozen and keeps 3 attempts; its resume after the release counts nothing; a real interruption then freezes it (exhausted)", async () => {
+  const b = await newBatch({ amounts: [1000, 2000, 3000, 4000] });
+  const realCreate = GL.create.bind(GL);
+  // the first run: interrupted after one payment (a real interruption, scheduled, not begun: 0 attempts)
+  let n = 0;
+  GL.create = async (...a) => { n += 1; if (n === 2) throw netError(); return realCreate(...a); };
+  try {
+    await job.runBatchProcessing(String(b._id), TENANT, {});
+  } finally {
+    GL.create = realCreate;
+  }
+  let w = await raw(b);
+  assert.equal(w.recoveryState, "pending");
+  assert.equal(w.recoveryKind, "interruption");
+  assert.equal(w.recoveryAttempts || 0, 0, "scheduled, not begun");
+  // as if two retries had begun and been interrupted before
+  await BatchDetail.collection.updateOne({ _id: b._id }, { $set: { recoveryAttempts: 2 } });
+  await makeDue(b);
+  // the third retry begins (counted) and batch maintenance begins during it
+  const lockId = nextLock();
+  n = 0;
+  GL.create = async (...a) => {
+    const out = await realCreate(...a);
+    n += 1;
+    if (n === 1) await maint.beginDrain({ lockId, by: "test" });
+    return out;
+  };
+  try {
+    await cron.tick();
+  } finally {
+    GL.create = realCreate;
+  }
+  w = await raw(b);
+  assert.equal(w.batchStatus, "processing_in_progress", "not frozen");
+  assert.equal(w.processingFailedAt, null);
+  assert.equal(w.recoveryAttempts, 3, "the third retry began; the maintenance stop added none");
+  assert.equal(w.recoveryKind, "maintenance");
+  assert.equal(w.maintenanceDeferrals, 1);
+  assert.equal(w.recoveryHistory.at(-1).outcome, "deferred:maintenance");
+  await assertStatesMatchLedger(b, 2);
+  await drainLockRelease(lockId);
+  // the resume after the release: no attempt; a real interruption during it: exhausted (3 began), frozen
+  await makeDue(b);
+  GL.create = async () => { throw netError(); };
+  try {
+    await cron.tick();
+  } finally {
+    GL.create = realCreate;
+  }
+  w = await raw(b);
+  assert.equal(w.batchStatus, "failed");
+  assert.ok(w.processingFailedAt);
+  assert.equal(w.recoveryAttempts, 3, "never more than 3 attempts; the resume counted none");
+  assert.match(w.processingFailureReason, /^BATCH_RECOVERY_EXHAUSTED/);
+  assert.deepEqual(w.recoveryHistory.map((h) => h.outcome), ["scheduled", "deferred:maintenance", "resumed:maintenance", "frozen:BATCH_RECOVERY_EXHAUSTED"]);
+  await assertStatesMatchLedger(b, 2);
+});
+
+test("attempts: while maintenance is draining or locked the lease schedules nothing (no repeated scheduling); after the release it schedules once", async () => {
+  const b = await newBatch({ status: "processing_in_progress", extra: { postingProtocol: 2, processingClaimId: "dead-worker", processingProgressAt: new Date(Date.now() - 3600_000), processingStartedAt: new Date(Date.now() - 3600_000) } });
+  const lockId = nextLock();
+  await maint.beginDrain({ lockId, by: "test" });
+  for (let i = 0; i < 3; i += 1) {
+    assert.deepEqual(await leaseRecovery.recoverInterruptedBatches(), [], "draining: nothing classified");
+    await cron.tick();
+  }
+  await cron.tick();
+  const locked = await maint.lockAfterDrain({ lockId, by: "test" });
+  assert.equal(locked.ok, true, JSON.stringify(locked));
+  for (let i = 0; i < 3; i += 1) {
+    assert.deepEqual(await leaseRecovery.recoverInterruptedBatches(), [], "locked: nothing classified");
+    await cron.tick();
+  }
+  let w = await raw(b);
+  assert.equal(w.processingClaimId, "dead-worker", "nothing scheduled while maintenance held");
+  assert.deepEqual(w.recoveryHistory || [], []);
+  assert.equal(w.recoveryAttempts || 0, 0);
+  await maint.releaseLock({ lockId, by: "test" });
+  const first = await leaseRecovery.recoverInterruptedBatches();
+  assert.equal(first.length, 1);
+  assert.equal(first[0].outcome, "scheduled");
+  assert.deepEqual(await leaseRecovery.recoverInterruptedBatches(), [], "a pending retry is not scheduled again");
+  w = await raw(b);
+  assert.deepEqual(w.recoveryHistory.map((h) => h.outcome), ["scheduled"]);
+  assert.equal(w.recoveryAttempts || 0, 0, "scheduled, not begun");
 });
 
 test("lock: refused without an acknowledgement, and even with serviceDownConfirmed while the database shows progress inside the lease or an import in progress; then every batch is stamped and every write path refuses", async () => {

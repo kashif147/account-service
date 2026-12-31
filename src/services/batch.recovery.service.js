@@ -23,6 +23,7 @@ import GLTransaction from "../models/glTransaction.model.js";
 import logger from "../config/logger.js";
 import { publishBatchProgressEvent } from "./batch.process.job.service.js";
 import { scheduleRecoveryOrFreeze, RECOVERY_PENDING } from "./batch.guardedRecovery.service.js";
+import { readMaintenanceState } from "./batch.maintenance.service.js";
 
 /** Send a batch's event (shared by the freeze and the guarded recovery). */
 export function publishForBatch(eventType, b, payload) {
@@ -55,6 +56,10 @@ const lastProgress = (b) => b.processingProgressAt || b.processingStartedAt || b
  * Returns the batches classified by this call.
  */
 export async function recoverInterruptedBatches({ now = new Date(), leaseMs = batchProcessLeaseMs() } = {}) {
+  // batch maintenance not open (draining, locked, or the guard unreadable): nothing is classified or scheduled
+  // (owner 2026-12-31: no repeated recovery scheduling while the maintenance lock is active). The cron tick
+  // checks this too; here it also holds for any other caller.
+  if (!(await readMaintenanceState()).open) return [];
   // a protocol-2 batch waiting for its guarded retry is not interrupted again by waiting. Only with the
   // protocol marker: a batch carrying a recovery state without it is never retried, so it is classified
   // here like any legacy batch (frozen) rather than left waiting forever (owner 2026-12-30: the marker is

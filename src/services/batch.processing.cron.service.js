@@ -106,7 +106,7 @@ export async function tick() {
       logger.warn({ found: Boolean(next) }, "[BatchCron] claim outcome uncertain; reconciled by claim id");
     }
     if (next?.resumed) {
-      logger.warn({ alert: "BATCH_RECOVERY_RESUMED", batchDetailId: String(next._id), attempt: next.recoveryAttempts }, "[BatchCron] resuming an interrupted protocol-2 batch");
+      logger.warn({ alert: "BATCH_RECOVERY_RESUMED", batchDetailId: String(next._id), attempt: next.recoveryAttempts, kind: next.recoveryKind ?? null }, "[BatchCron] resuming an interrupted protocol-2 batch");
     }
     if (!next) return;
     runningClaim = myClaim;
