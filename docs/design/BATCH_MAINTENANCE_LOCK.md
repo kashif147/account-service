@@ -207,10 +207,12 @@ What happens to messages (unchanged by C):
 What C adds (`src/rabbitMQ/consumerDrain.js`, installed on this service's middleware consumer instance; the
 middleware package is unchanged):
 
-- the coordinator's step `stop-consuming` (after the batch drain) cancels every consumer: the broker delivers no new
-  message to this process;
+- the coordinator's step `stop-consuming` (right after the batch stop is requested, before the drain waits) cancels
+  every consumer: the broker delivers no new message to this process;
 - in-flight handlers are counted and the drain waits for them (`deliveries` in the busy report, within
   `SHUTDOWN_DRAIN_TIMEOUT_MS`); a delivery arriving after the stop is nacked with requeue, never handled;
+- if the drain times out with a handler still running, the process exits 1 and that message, unacknowledged, is
+  redelivered by the broker; a redelivery does not prove the first run caused no side effect;
 - the middleware's retry (ack, then republish after 5 / 10 / 15 s from an in-process timer, lost on exit) is replaced
   for this instance: during a stop a failed message is nacked with requeue instead; retries already waiting are
   republished at once by the step `flush-retries` before the broker connection closes;
