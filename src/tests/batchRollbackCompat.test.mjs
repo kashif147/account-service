@@ -666,3 +666,58 @@ test("proposal A does not cover work submitted through the rollback image itself
   assert.equal(await anyGl(P), 1);
   await unlock(lockId);
 });
+
+test("legacy fence: with the validator installed the rollback image creates, queues and claims nothing, through every path (its writes are refused by the server), and posts nothing; edits of a pending batch pass; release refuses until it is removed", async () => {
+  await settle();
+  const P = await newBatch({ amounts: [1800] });
+  const Q = await newBatch({ amounts: [1900] });
+  await BatchDetail.updateOne({ _id: Q._id, tenantId: TENANT }, { $set: { batchStatus: "queued", queuedAt: new Date() } });
+  const base = ["--expect-db=batch_rollback_compat_dev", "--by=test-operator"];
+  const lockId = await lockForFreeze();
+  const validatorOf = async () => ((await mongoose.connection.db.listCollections({ name: "batchdetails" }).toArray())[0]?.options?.validator) ?? null;
+  try {
+    // refused while a batch would violate it (Q is queued), nothing changed
+    const early = runMaint(["fence-legacy", "--apply", ...base, `--lock-id=${lockId}`]);
+    assert.equal(early.status, 3, early.stdout + early.stderr);
+    assert.equal(await validatorOf(), null);
+    // the procedure: requeue, then the fence (dry run first)
+    assert.equal(runMaint(["requeue-queued", "--apply", ...base, `--lock-id=${lockId}`, "--reason=rollback"]).status, 0);
+    const dry = runMaint(["fence-legacy", ...base, `--lock-id=${lockId}`]);
+    assert.equal(dry.status, 0, dry.stderr);
+    assert.equal(dry.out.result.dryRun, true);
+    assert.equal(await validatorOf(), null, "dry run changes nothing");
+    const on = runMaint(["fence-legacy", "--apply", ...base, `--lock-id=${lockId}`]);
+    assert.equal(on.status, 0, on.stdout + on.stderr);
+    assert.equal(on.out.legacyFence.isFence, true);
+
+    // the rollback image: queue endpoint, consumer path (a stale message), cron, lease recovery
+    const glBefore = await GL.countDocuments({ tenantId: TENANT });
+    const o = runRollbackImage([P._id, Q._id], { recoverAfterLease: true });
+    for (const b of [P, Q]) {
+      assert.equal(o.queue[b._id], 500, `its queue write is refused: ${JSON.stringify(o)}`);
+      assert.notEqual(o.consumer[b._id].success, true);
+      assert.equal(o.final[b._id].status, "pending");
+      assert.equal(o.final[b._id].marker, false);
+    }
+    assert.equal(await GL.countDocuments({ tenantId: TENANT }), glBefore, "nothing posted");
+    // any client: a new batch (no stamp) and queueing are refused by the server; a pending edit passes
+    await assert.rejects(rawNewBatch(), (e) => e.code === 121);
+    await assert.rejects(BatchDetail.collection.updateOne({ _id: P._id }, { $set: { batchStatus: "queued" } }), (e) => e.code === 121);
+    await assert.rejects(BatchDetail.collection.updateOne({ _id: P._id }, { $set: { batchStatus: "processing_in_progress" } }), (e) => e.code === 121);
+    assert.equal((await BatchDetail.collection.updateOne({ _id: P._id }, { $set: { description: "edited while fenced" } })).modifiedCount, 1);
+
+    // release refuses while the fence is installed
+    const rel = runMaint(["release", "--apply", ...base, `--lock-id=${lockId}`]);
+    assert.equal(rel.status, 3, rel.stdout + rel.stderr);
+    assert.equal((await reload(P)).maintenanceLockId, lockId);
+    // another lock's id cannot remove it
+    assert.equal(runMaint(["unfence-legacy", "--apply", ...base, "--lock-id=other-lock-01"]).status, 3);
+  } finally {
+    const off = runMaint(["unfence-legacy", "--apply", ...base, `--lock-id=${lockId}`]);
+    assert.equal(off.status, 0, off.stdout + off.stderr);
+  }
+  assert.equal(await validatorOf(), null);
+  await unlock(lockId);
+  // after the release the current code writes again
+  assert.equal((await BatchDetail.updateOne({ _id: P._id, tenantId: TENANT }, { $set: { description: "after release" } })).matchedCount, 1);
+});

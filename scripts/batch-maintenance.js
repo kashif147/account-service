@@ -16,7 +16,14 @@
  *                                       posting traces (findPostedTraces) is returned to pending, audited in
  *                                       maintenanceRequeues[]; a batch with traces or an unreadable check stays
  *                                       queued and is counted (the freeze then refuses). Without --apply: dry run
- *   release --lock-id=<id> --reason=..  unstamps every batch, then -> open (a separate, approved step)
+ *   fence-legacy --lock-id=<id>         (rollback only; A DATABASE CONFIGURATION CHANGE, own approval) while
+ *                                       locked: a collection validator on batchdetails refuses, for every image,
+ *                                       a new batch, queueing and every claim (src/services/batch.legacyFence.service.js);
+ *                                       refused while a batch violates it or another validator exists. Dry run
+ *                                       without --apply
+ *   unfence-legacy --lock-id=<id>       removes that validator (only this lock's), restoring the options before it
+ *   release --lock-id=<id> --reason=..  unstamps every batch, then -> open (a separate, approved step); refused
+ *                                       while a fence is installed
  *
  * Every step other than status needs --apply and --expect-db=<database name> (assertMigrationTarget). A step whose
  * outcome was lost is run again: each is idempotent for its own lock id. Prints counts and states only (no member
@@ -28,6 +35,7 @@ import dotenvFlow from "dotenv-flow";
 import mongoose from "mongoose";
 import { assertMigrationTarget } from "./lib/migrationTargetGuard.js";
 import { requeueQueuedToPending } from "../src/services/batch.rollbackRequeue.service.js";
+import { fenceLegacy, legacyFenceStatus, unfenceLegacy } from "../src/services/batch.legacyFence.service.js";
 import {
   beginDrain,
   databaseActivity,
@@ -47,8 +55,8 @@ const apply = argv.includes("--apply");
 const step = argv.find((a) => !a.startsWith("--")) || "status";
 
 async function main() {
-  if (!["status", "begin", "lock", "requeue-queued", "release"].includes(step)) throw new Error(`unknown step ${step}`);
-  const dryRunnable = step === "requeue-queued";
+  if (!["status", "begin", "lock", "requeue-queued", "fence-legacy", "unfence-legacy", "release"].includes(step)) throw new Error(`unknown step ${step}`);
+  const dryRunnable = ["requeue-queued", "fence-legacy", "unfence-legacy"].includes(step);
   if (step !== "status" && !apply && !dryRunnable) throw new Error(`${step} changes state: it needs --apply (and --expect-db)`);
   const lockId = arg("lock-id");
   if (step !== "status" && !/^[A-Za-z0-9._:-]{8,64}$/.test(lockId)) throw new Error("--lock-id=<8-64 of [A-Za-z0-9._:-]> required");
@@ -62,6 +70,8 @@ async function main() {
     if (step === "begin") result = await beginDrain({ lockId, by, reason: arg("reason") || null });
     else if (step === "lock") result = await lockAfterDrain({ lockId, by, serviceDownConfirmed: argv.includes("--service-down-confirmed") });
     else if (step === "release") result = await releaseLock({ lockId, by, reason: arg("reason") || null });
+    else if (step === "fence-legacy") result = await fenceLegacy({ lockId, by, apply });
+    else if (step === "unfence-legacy") result = await unfenceLegacy({ lockId, by, apply });
     else if (step === "requeue-queued") {
       const r = await requeueQueuedToPending({ lockId, by, reason: arg("reason") || null, apply });
       result = { ...r, ok: r.refused == null, reason: r.refused };
@@ -71,7 +81,7 @@ async function main() {
     }
     const m = await readMaintenanceState();
     const acks = Object.values(m.acks || {}).map((a) => ({ at: a.at, lockId: a.lockId, running: a.running }));
-    const out = { database: db, step, result: result || null, state: m.state, lockId: m.lockId, acks, activity: await databaseActivity() };
+    const out = { database: db, step, result: result || null, state: m.state, lockId: m.lockId, acks, activity: await databaseActivity(), legacyFence: await legacyFenceStatus() };
     console.log(JSON.stringify(out, null, 2));
     if (result?.incomplete) {
       console.error(`[batch-maintenance] INCOMPLETE: ${result.incomplete} (the batches returned are audited)`);

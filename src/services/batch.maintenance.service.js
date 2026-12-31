@@ -222,6 +222,11 @@ export async function releaseLock({ lockId, by, reason }) {
   const m = await readMaintenanceState();
   if (m.state === "open") return { ok: true, state: "open", unstamped: 0, alreadyOpen: true };
   if (m.lockId !== lockId) return { ok: false, reason: `guard is held by lock ${m.lockId}, not ${lockId}` };
+  // a legacy fence (collection validator) must be removed first: unstamping would violate it
+  const [info] = await mongoose.connection.db.listCollections({ name: BatchDetail.collection.collectionName }).toArray();
+  if (info?.options?.validator && Object.keys(info.options.validator).length) {
+    return { ok: false, reason: "a validator (legacy fence) is installed on batchdetails: remove it first (unfence-legacy)" };
+  }
   const u = await BatchDetail.collection.updateMany({ maintenanceLockId: lockId }, { $set: { maintenanceLockId: null } }, { writeConcern: { w: "majority" } });
   const r = await BatchMaintenanceGuard.collection.updateOne(
     { _id: MAINTENANCE_GUARD_ID, state: m.state, lockId },
