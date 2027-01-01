@@ -30,18 +30,38 @@ const settle = (fn) =>
     }
   });
 
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 /**
- * Resolves once every log line written so far has left the process (pino's destination, then stdout and
- * stderr), or after timeoutMs whatever happens, so an exit path never hangs on it. Never throws.
+ * Production destination (pino's default, a SonicBoom 4.x on fd 1, asynchronous): its flush(cb) calls back at
+ * once (minLength 0) and its flushSync() skips a chunk whose write is in flight, so neither alone keeps the
+ * order. Wait until no write is in flight (SonicBoom's own _writing flag), then write the rest synchronously.
+ */
+async function drainSonicBoom(dest, deadline) {
+  if (!dest || typeof dest.flushSync !== "function" || !("_writing" in dest)) return;
+  while (dest._writing && Date.now() < deadline) await pause(2);
+  if (!dest._writing) {
+    try {
+      dest.flushSync();
+    } catch {
+      // nothing more can be done at exit
+    }
+  }
+}
+
+/**
+ * Resolves once every log line written so far has left the process, in order (pino's destination, then stdout
+ * and stderr), or after timeoutMs whatever happens, so an exit path never hangs on it. Never throws.
  */
 export async function flushLogs({ timeoutMs = 1000 } = {}) {
+  const deadline = Date.now() + timeoutMs;
   let timer;
   const cap = new Promise((resolve) => {
     timer = setTimeout(resolve, timeoutMs);
     timer.unref?.();
   });
   const work = (async () => {
-    await settle((cb) => logger.flush(cb));
+    await drainSonicBoom(logger[pino.symbols.streamSym], deadline);
     await Promise.all([process.stdout, process.stderr].map((s) => settle((cb) => s.write("", cb))));
   })();
   await Promise.race([work, cap]);

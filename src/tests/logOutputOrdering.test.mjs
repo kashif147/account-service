@@ -9,8 +9,8 @@
 //     declared length over the foreign bytes and dropped the result.
 // Fix (config/logger.js): outside production the logger writes through process.stdout (one ordered stream), and the
 // shutdown coordinator flushes the log before it exits. Each case reads the child's output slowly, like a busy runner,
-// so the pipe fills. Controls (the previous logger.js / coordinator): case 1 lost or reordered the steps, case 2 put
-// log lines inside blocks.
+// so the pipe fills. Controls (the previous logger.js / coordinator): the shutdown cases lost or reordered the steps
+// (the "larger than the pipe" case deterministically, in both log destinations), case 2 put log lines inside blocks.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -19,13 +19,18 @@ import { fileURLToPath } from "node:url";
 
 const fixtures = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures");
 
-function runSlowlyRead(file, env) {
+function runSlowlyRead(file, env, { holdMs = 0 } = {}) {
   return new Promise((resolve, reject) => {
     const childEnv = { ...process.env, ...env };
     for (const k of ["MONGO_URI", "MONGODB_URI", "RABBIT_URL", "RABBITMQ_URL"]) delete childEnv[k];
     const child = spawn(process.execPath, [path.join(fixtures, file)], { env: childEnv, stdio: ["ignore", "pipe", "pipe"] });
     let out = "";
     let err = "";
+    if (holdMs) {
+      // not reading at all at first: the pipe fills and the child's writes stay in flight
+      child.stdout.pause();
+      setTimeout(() => child.stdout.resume(), holdMs);
+    }
     child.stdout.on("data", (d) => {
       out += d;
       child.stdout.pause();
@@ -46,6 +51,20 @@ for (const nodeEnv of ["development", "production"]) {
       const r = await runSlowlyRead("logShutdown.child.mjs", { NODE_ENV: nodeEnv, NOISE: String(150 + run * 40) });
       assert.equal(r.code, 0, r.err.slice(-2000));
       assert.deepEqual(stepsOf(r.out), STEPS, `run ${run}`);
+    }
+  });
+}
+
+for (const nodeEnv of ["development", "production"]) {
+  test(`shutdown (${nodeEnv} log destination) while a line larger than the pipe is still being written: the steps come after it, whole and in order - 3 runs`, async () => {
+    const BIG = 300000;
+    for (let run = 0; run < 3; run++) {
+      const r = await runSlowlyRead("logShutdown.child.mjs", { NODE_ENV: nodeEnv, NOISE: "20", BIG_LINE_BYTES: String(BIG) }, { holdMs: 500 });
+      assert.equal(r.code, 0, r.err.slice(-2000));
+      const bigAt = r.out.indexOf("Z".repeat(BIG));
+      assert.ok(bigAt >= 0, `run ${run}: the big line arrived whole`);
+      assert.deepEqual(stepsOf(r.out), STEPS, `run ${run}`);
+      assert.ok(r.out.indexOf("step stop-accepting") > bigAt + BIG, `run ${run}: the steps came after the big line`);
     }
   });
 }
