@@ -96,6 +96,7 @@ import {
   startAuthorisationExpiryCron,
 } from "./services/authorisationExpiry.cron.service.js";
 import { startEventRefundRecoveryCron } from "./services/eventCancellationRefund.service.js";
+import { startMemberInvoiceRecoveryCron } from "./handlers/application.approval.listener.js";
 
 const app = express();
 
@@ -143,6 +144,7 @@ if (process.env.NODE_ENV !== "test") {
   startOutboxRelay();
   startAuthorisationExpiryCron();
   startEventRefundRecoveryCron(); // durable event-cancellation refund jobs (retries and resumed claims)
+  startMemberInvoiceRecoveryCron(); // durable membership invoice jobs (D5: retries and resumed claims)
 }
 
 // Graceful shutdown: one coordinator (services/shutdown.coordinator.js), registered by bin/account-service.js

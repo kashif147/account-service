@@ -84,6 +84,15 @@ export async function connectDB(
   } catch (e) {
     logger.warn({ err: e.message, collection: "refunds" }, "Event-cancellation refund key index creation failed");
   }
+  // Membership invoice jobs (D5, 2027-01-01): unique {tenantId, invoiceKey}. Until it is confirmed the
+  // members.subscription.current.updated.v1 consumer keeps the message unacknowledged (intake retries).
+  try {
+    const { ensureMemberInvoiceJobIndexes } = await import("../models/memberInvoiceJob.model.js");
+    const ok = await ensureMemberInvoiceJobIndexes();
+    logger.info({ collection: "memberinvoicejobs", uniqueIndexConfirmed: ok }, "Member invoice job indexes ensured");
+  } catch (e) {
+    logger.warn({ err: e.message, collection: "memberinvoicejobs" }, "Member invoice job index creation failed");
+  }
   // Ledger integrity gate (design 2.14): confirmed at startup so a missing unique index or missing
   // transaction support is alerted before the first posting; posting and batch claims stay closed (503)
   // until it is confirmed, and it is re-checked on demand.
