@@ -54,6 +54,7 @@ const MemberInvoiceJobSchema = new Schema(
     lastError: { type: String, default: null },
     // D7: set while no catalogue price exists (the first time it was found missing); cleared when the invoice posts
     awaitingPricingSince: { type: Date, default: null },
+    pricingAlertedAt: { type: Date, default: null }, // the last MEMBER_INVOICE_PRICING_MISSING alert
     outcome: {
       result: { type: String, default: null }, // invoiced | already_invoiced | no_fee
       docNo: { type: String, default: null },

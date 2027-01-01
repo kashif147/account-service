@@ -20,6 +20,9 @@ export const MEMBER_INVOICE_JOB_LEASE_MS = 5 * 60e3; // a claim older than this 
 // invoice (same docNo, posting date and pricing reference date as stored at intake).
 export const MEMBER_INVOICE_PRICE_MISSING = "MEMBER_INVOICE_PRICE_MISSING";
 export const MEMBER_INVOICE_PRICING_RECHECK_MS = 60 * 60e3;
+// The finance alert while a job waits for pricing: at the first detection, then at most once per interval (owner
+// 2027-01-02: no unnecessary repeated alerts); the hourly rechecks in between log without an alert.
+export const MEMBER_INVOICE_PRICING_ALERT_INTERVAL_MS = 24 * 60 * 60e3;
 
 const isDuplicateKey = (err) => err?.code === 11000 || /E11000/.test(String(err?.message || ""));
 
@@ -68,7 +71,7 @@ export const mongoMemberInvoiceJobStore = {
   async finish({ job, set, history }) {
     const r = await MemberInvoiceJob.updateOne(
       { _id: job._id, tenantId: job.tenantId, status: "processing", claimId: job.claimId },
-      { $set: { ...set, claimId: null }, $push: { history } },
+      { $set: { ...set, claimId: null }, ...(history ? { $push: { history } } : {}) },
     );
     return r.modifiedCount === 1;
   },
@@ -86,6 +89,7 @@ export const memberInvoiceJobDefaults = Object.freeze({
   maxAttempts: MEMBER_INVOICE_MAX_ATTEMPTS,
   leaseMs: MEMBER_INVOICE_JOB_LEASE_MS,
   pricingRecheckMs: MEMBER_INVOICE_PRICING_RECHECK_MS,
+  pricingAlertIntervalMs: MEMBER_INVOICE_PRICING_ALERT_INTERVAL_MS,
 });
 
 /**
@@ -147,12 +151,23 @@ export async function runMemberInvoiceJobAttempt({ jobId, tenantId }, deps) {
       // not a failed attempt: the claim's attempt is handed back, the job waits for pricing (never frozen for it)
       const recheckMs = deps.pricingRecheckMs ?? MEMBER_INVOICE_PRICING_RECHECK_MS;
       const since = job.awaitingPricingSince || at;
-      deps.logger.error(
-        { alert: "MEMBER_INVOICE_PRICING_MISSING", tenantId: job.tenantId, jobId: String(job._id), invoiceKey: job.invoiceKey, docNo: job.docNo, memberId: job.memberId, categoryName: job.categoryName, dateJoined: job.dateJoined, awaitingPricingSince: since, recheckInMs: recheckMs, err: message },
-        "member invoice not posted: no catalogue price for the membership category - finance must establish the price; rechecked automatically",
-      );
+      const alertEveryMs = deps.pricingAlertIntervalMs ?? MEMBER_INVOICE_PRICING_ALERT_INTERVAL_MS;
+      const alertDue = !job.pricingAlertedAt || at.getTime() - new Date(job.pricingAlertedAt).getTime() >= alertEveryMs;
+      const fields = { tenantId: job.tenantId, jobId: String(job._id), invoiceKey: job.invoiceKey, docNo: job.docNo, memberId: job.memberId, categoryName: job.categoryName, dateJoined: job.dateJoined, productMatch: err.productMatch ?? null, awaitingPricingSince: since, recheckInMs: recheckMs, err: message };
+      if (alertDue) {
+        deps.logger.error(
+          { alert: "MEMBER_INVOICE_PRICING_MISSING", ...fields },
+          "member invoice not posted: no catalogue price for the membership category - finance must establish the price; rechecked automatically",
+        );
+      } else {
+        deps.logger.info(fields, "member invoice still waiting for a catalogue price (finance already alerted)");
+      }
+      const set = { status: "pending", attempts: attempt - 1, nextAttemptAt: new Date(at.getTime() + recheckMs), awaitingPricingSince: since, lastError: message };
+      if (alertDue) set.pricingAlertedAt = at;
+      // one history entry per wait, not one per hourly recheck
+      const history = job.awaitingPricingSince ? null : { at, attempt, outcome: "awaiting_pricing", detail: message };
       await deps.jobs
-        .finish({ job, set: { status: "pending", attempts: attempt - 1, nextAttemptAt: new Date(at.getTime() + recheckMs), awaitingPricingSince: since, lastError: message }, history: { at, attempt, outcome: "awaiting_pricing", detail: message } })
+        .finish({ job, set, history })
         .catch((e) => deps.logger.error({ err: e?.message, jobId: String(job._id) }, "member invoice job: pricing wait not recorded - its lease expiry rechecks it"));
       return { ...base, error: "price_missing", awaitingPricing: true };
     }
@@ -179,7 +194,7 @@ export async function runMemberInvoiceJobAttempt({ jobId, tenantId }, deps) {
   try {
     recorded = await deps.jobs.finish({
       job,
-      set: { status: "completed", outcome, completedAt: at, lastError: null, awaitingPricingSince: null },
+      set: { status: "completed", outcome, completedAt: at, lastError: null, awaitingPricingSince: null, pricingAlertedAt: null },
       history: { at, attempt, outcome: "completed", detail: outcome?.result ?? null },
     });
   } catch (e) {
