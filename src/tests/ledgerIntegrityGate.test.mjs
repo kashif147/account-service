@@ -133,12 +133,16 @@ test("the gate is checked before every ledger transaction (source check)", async
 
 test("consumer path: a gate deferral publishes no completion event (source check)", async () => {
   const fs = await import("node:fs");
-  const src = fs.readFileSync(new URL("../rabbitMQ/index.js", import.meta.url), "utf8");
-  const call = src.indexOf("const result = await runBatchProcessing(");
-  const deferral = src.indexOf('result.code === "LEDGER_INTEGRITY_UNCONFIRMED"', call);
-  const publish = src.indexOf("BATCH_PROCESS_EVENTS.BATCH_PROCESS_COMPLETED", call);
-  assert.ok(call > 0 && deferral > call && deferral < publish);
-  assert.match(src.slice(deferral, publish), /return;/);
+  // the consumer's handler (D4, 2027-01-01: handlers/batchProcessRequested.handler.js) publishes no completion at
+  // all; the gate deferral still returns before anything else. Behaviour: batchProcessRequestedHandler.test.mjs.
+  const src = fs.readFileSync(new URL("../handlers/batchProcessRequested.handler.js", import.meta.url), "utf8");
+  const call = src.indexOf("const result = await run(");
+  const deferral = src.indexOf('result?.code === "LEDGER_INTEGRITY_UNCONFIRMED"', call);
+  assert.ok(call > 0 && deferral > call);
+  const branchEnd = src.indexOf("\n  }", deferral); // the if-block's closing brace
+  assert.ok(branchEnd > deferral);
+  assert.match(src.slice(deferral, branchEnd), /return \{ outcome: "deferred"/);
+  assert.doesNotMatch(src, /publish\(|BATCH_PROCESS_COMPLETED|batch\.process\.completed\.v1"\s*,/);
 });
 
 test("the gate is checked at startup (connectDB)", async () => {
