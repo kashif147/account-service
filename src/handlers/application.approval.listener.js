@@ -20,6 +20,7 @@ import { resolveLedgerEventTenant } from "../helpers/eventTenant.js";
 import {
   acceptMemberInvoiceJob,
   MEMBER_INVOICE_PRICE_MISSING,
+  MEMBER_INVOICE_INCOME_ACCOUNT_MISSING,
   memberInvoiceJobDefaults,
   runDueMemberInvoiceJobs,
   runMemberInvoiceJobAttempt,
@@ -266,11 +267,19 @@ function resolveIncomeCodeKey(categoryName, categoryToIncomeCode) {
   return null;
 }
 
-async function getIncomeCodeForCategory(categoryName, tenantId) {
+/**
+ * The income account for a membership category. Legacy (default): an unmapped category, or a mapped code the
+ * tenant's chart lacks, gets 4000 - which is General All Grades income, not an unallocated account (D10).
+ * strict (the membership invoice, D10): those cases return null (source says why) and nothing is posted to 4000.
+ */
+async function getIncomeCodeForCategory(categoryName, tenantId, { strict = false } = {}) {
   // Default mapping - customize based on your CoA (keys are canonical; variants match via normalize + prefix)
   const categoryToIncomeCode = {
     "General All Grades": "4000",
     "Short-term / Relief": "4010",
+    // D10 (P1, owner 2027-01-02): the chart's own account for this category (template 4020 "Subscription income -
+    // Postgraduate Students"); before, it fell through to 4000, General All Grades income
+    "Postgraduate Students": "4020",
     "Private nursing home": "4040",
     "Affiliate members": "4050",
     Lecturing: "4060",
@@ -283,7 +292,12 @@ async function getIncomeCodeForCategory(categoryName, tenantId) {
   const code = resolveIncomeCodeKey(categoryName, categoryToIncomeCode);
   if (code) {
     const coa = tenantId ? await CoA.findOne({ tenantId, code }).lean() : null;
-    if (coa) return code;
+    if (coa) return strict ? { code, source: "mapped" } : code;
+  }
+  if (strict) {
+    const source = code ? "not_in_chart" : "unmapped";
+    logger.warn({ categoryName, tenantId, resolvedCode: code, source }, "No income account for the membership category - not defaulted to 4000");
+    return { code: null, source, mappedCode: code };
   }
 
   logger.warn(
@@ -312,6 +326,9 @@ export async function getMembershipPricing({
   // and case) and be the only product that does; a partial match ("Associate" in "Retired Associate") or two
   // exact matches are not a price (productMatch says why). Other callers leave it off: their matching is unchanged.
   requireExactProduct = false,
+  // D10: the membership invoice never credits 4000 for a category that is not mapped to its own income account
+  // (incomeCode null, incomeCodeSource says why). Other callers leave it off and keep the 4000 default for now.
+  requireIncomeAccount = false,
 }) {
   let annualFee = null; // Always start with null - ignore subscriptionDetails.annualFee
   let incomeCode = null;
@@ -551,8 +568,15 @@ export async function getMembershipPricing({
   }
 
   // Get income code from category mapping (not from product.code)
+  let incomeCodeSource = null;
   if (incomeCode == null) {
-    incomeCode = await getIncomeCodeForCategory(categoryName, tenantId);
+    if (requireIncomeAccount) {
+      const r = await getIncomeCodeForCategory(categoryName, tenantId, { strict: true });
+      incomeCode = r.code;
+      incomeCodeSource = r.source;
+    } else {
+      incomeCode = await getIncomeCodeForCategory(categoryName, tenantId);
+    }
   }
 
   // Where the fee came from, for callers that must not charge a default (payment links accept
@@ -584,7 +608,13 @@ export async function getMembershipPricing({
 
   // Return annualFee in cents (as stored in pricing table)
   // Note: Caller should convert to base currency (divide by 100) when passing to invoice function
-  return { incomeCode, annualFee, priceSource, ...(requireExactProduct ? { productMatch } : {}) };
+  return {
+    incomeCode,
+    annualFee,
+    priceSource,
+    ...(requireExactProduct ? { productMatch } : {}),
+    ...(requireIncomeAccount ? { incomeCodeSource } : {}),
+  };
 }
 
 /**
@@ -736,7 +766,7 @@ export async function postMembershipInvoiceForJob(job) {
   const { tenantId, applicationId, memberId, profileId, docNo } = job;
   // Get income code and annual fee (from pricing if available)
   // Wrap in global limiter to prevent connection pool exhaustion
-  const { incomeCode, annualFee, priceSource, productMatch } = await globalDBLimiter(async () => {
+  const { incomeCode, annualFee, priceSource, productMatch, incomeCodeSource } = await globalDBLimiter(async () => {
     return await getMembershipPricing({
       categoryName: job.categoryName,
       subscriptionDetails: job.subscriptionDetails || {},
@@ -746,6 +776,7 @@ export async function postMembershipInvoiceForJob(job) {
       applicationId,
       referenceIsoDate: job.postingDate,
       requireExactProduct: true,
+      requireIncomeAccount: true,
     });
   });
 
@@ -788,6 +819,15 @@ export async function postMembershipInvoiceForJob(job) {
     throw Object.assign(
       new Error(`no catalogue price for membership category "${job.categoryName ?? ""}" on ${job.dateJoined ?? "the start date"} (product match: ${productMatch ?? "n/a"}) - invoice not posted`),
       { code: MEMBER_INVOICE_PRICE_MISSING, awaitingPricing: true, productMatch },
+    );
+  }
+  // D10 (P1, owner 2027-01-02): income is credited only to the category's own income account. An unmapped
+  // category, or one whose account the tenant's chart lacks, is not posted to 4000 (General All Grades income):
+  // the job waits for the configuration like a missing price, finance alerted.
+  if (priceSource === "catalogue" && !incomeCode) {
+    throw Object.assign(
+      new Error(`no income account for membership category "${job.categoryName ?? ""}" (${incomeCodeSource ?? "unresolved"}) - invoice not posted`),
+      { code: MEMBER_INVOICE_INCOME_ACCOUNT_MISSING, awaitingPricing: true, incomeCodeSource },
     );
   }
 
