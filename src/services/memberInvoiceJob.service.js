@@ -19,6 +19,18 @@ export const MEMBER_INVOICE_JOB_LEASE_MS = 5 * 60e3; // a claim older than this 
 // check does not use up one of the recovery attempts. Once finance establishes the price, the next recheck posts the
 // invoice (same docNo, posting date and pricing reference date as stored at intake).
 export const MEMBER_INVOICE_PRICE_MISSING = "MEMBER_INVOICE_PRICE_MISSING";
+// D10: no income account for the category (unmapped, or not in the tenant's chart): waits like a missing price
+export const MEMBER_INVOICE_INCOME_ACCOUNT_MISSING = "MEMBER_INVOICE_INCOME_ACCOUNT_MISSING";
+const WAITING_FOR_CONFIGURATION = {
+  [MEMBER_INVOICE_PRICE_MISSING]: {
+    alert: "MEMBER_INVOICE_PRICING_MISSING",
+    msg: "member invoice not posted: no catalogue price for the membership category - finance must establish the price; rechecked automatically",
+  },
+  [MEMBER_INVOICE_INCOME_ACCOUNT_MISSING]: {
+    alert: "MEMBER_INVOICE_INCOME_ACCOUNT_MISSING",
+    msg: "member invoice not posted: the membership category has no income account of its own - finance must map it; rechecked automatically",
+  },
+};
 export const MEMBER_INVOICE_PRICING_RECHECK_MS = 60 * 60e3;
 // The finance alert while a job waits for pricing: at the first detection, then at most once per interval (owner
 // 2027-01-02: no unnecessary repeated alerts); the hourly rechecks in between log without an alert.
@@ -147,20 +159,18 @@ export async function runMemberInvoiceJobAttempt({ jobId, tenantId }, deps) {
   } catch (err) {
     const at = deps.now();
     const message = String(err?.message || err).slice(0, 500);
-    if (err?.code === MEMBER_INVOICE_PRICE_MISSING) {
+    const waiting = WAITING_FOR_CONFIGURATION[err?.code];
+    if (waiting) {
       // not a failed attempt: the claim's attempt is handed back, the job waits for pricing (never frozen for it)
       const recheckMs = deps.pricingRecheckMs ?? MEMBER_INVOICE_PRICING_RECHECK_MS;
       const since = job.awaitingPricingSince || at;
       const alertEveryMs = deps.pricingAlertIntervalMs ?? MEMBER_INVOICE_PRICING_ALERT_INTERVAL_MS;
       const alertDue = !job.pricingAlertedAt || at.getTime() - new Date(job.pricingAlertedAt).getTime() >= alertEveryMs;
-      const fields = { tenantId: job.tenantId, jobId: String(job._id), invoiceKey: job.invoiceKey, docNo: job.docNo, memberId: job.memberId, categoryName: job.categoryName, dateJoined: job.dateJoined, productMatch: err.productMatch ?? null, awaitingPricingSince: since, recheckInMs: recheckMs, err: message };
+      const fields = { tenantId: job.tenantId, jobId: String(job._id), invoiceKey: job.invoiceKey, docNo: job.docNo, memberId: job.memberId, categoryName: job.categoryName, dateJoined: job.dateJoined, productMatch: err.productMatch ?? null, incomeCodeSource: err.incomeCodeSource ?? null, awaitingPricingSince: since, recheckInMs: recheckMs, err: message };
       if (alertDue) {
-        deps.logger.error(
-          { alert: "MEMBER_INVOICE_PRICING_MISSING", ...fields },
-          "member invoice not posted: no catalogue price for the membership category - finance must establish the price; rechecked automatically",
-        );
+        deps.logger.error({ alert: waiting.alert, ...fields }, waiting.msg);
       } else {
-        deps.logger.info(fields, "member invoice still waiting for a catalogue price (finance already alerted)");
+        deps.logger.info(fields, "member invoice still waiting for its configuration (finance already alerted)");
       }
       const set = { status: "pending", attempts: attempt - 1, nextAttemptAt: new Date(at.getTime() + recheckMs), awaitingPricingSince: since, lastError: message };
       if (alertDue) set.pricingAlertedAt = at;
