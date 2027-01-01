@@ -19,6 +19,7 @@ import { isNoFeeMembershipCategory } from "../helpers/noFeeMembershipCategory.js
 import { resolveLedgerEventTenant } from "../helpers/eventTenant.js";
 import {
   acceptMemberInvoiceJob,
+  MEMBER_INVOICE_PRICE_MISSING,
   memberInvoiceJobDefaults,
   runDueMemberInvoiceJobs,
   runMemberInvoiceJobAttempt,
@@ -306,10 +307,16 @@ export async function getMembershipPricing({
   profileId,
   applicationId,
   referenceIsoDate,
+  // D7 (owner 2027-01-02): the membership invoice needs the price of THIS category. With this option the
+  // product must match the category exactly (its code, case-insensitive, or its name after normalising spaces
+  // and case) and be the only product that does; a partial match ("Associate" in "Retired Associate") or two
+  // exact matches are not a price (productMatch says why). Other callers leave it off: their matching is unchanged.
+  requireExactProduct = false,
 }) {
   let annualFee = null; // Always start with null - ignore subscriptionDetails.annualFee
   let incomeCode = null;
   let product = null;
+  let productMatch = null;
 
   if (isNoFeeMembershipCategory(categoryName)) {
     logger.info(
@@ -336,7 +343,7 @@ export async function getMembershipPricing({
       "i"
     );
 
-    product = await Product.findOne({
+    const productFilter = {
       tenantId,
       isDeleted: false,
       isActive: true,
@@ -346,7 +353,28 @@ export async function getMembershipPricing({
         // Also try case-insensitive code match
         { code: { $regex: new RegExp(`^${categoryEscaped}$`, "i") } },
       ],
-    }).lean();
+    };
+    if (!requireExactProduct) {
+      product = await Product.findOne(productFilter).lean();
+    } else {
+      const wanted = normalizeCategoryLabel(categoryName);
+      const candidates = wanted ? await Product.find(productFilter).limit(50).lean() : [];
+      const exact = candidates.filter(
+        (p) =>
+          (p.code != null && String(p.code).trim().toUpperCase() === categoryUpper) ||
+          (p.name != null && normalizeCategoryLabel(p.name) === wanted),
+      );
+      if (exact.length === 1) {
+        product = exact[0];
+        productMatch = "exact";
+      } else {
+        productMatch = exact.length > 1 ? "ambiguous" : candidates.length ? "not_exact" : "none";
+        logger.warn(
+          { categoryName, tenantId, productMatch, candidates: candidates.map((p) => ({ productId: p._id, code: p.code, name: p.name })), profileId, applicationId },
+          "No single product matches the membership category exactly - no catalogue price",
+        );
+      }
+    }
 
     if (product) {
       logger.info(
@@ -556,7 +584,7 @@ export async function getMembershipPricing({
 
   // Return annualFee in cents (as stored in pricing table)
   // Note: Caller should convert to base currency (divide by 100) when passing to invoice function
-  return { incomeCode, annualFee, priceSource };
+  return { incomeCode, annualFee, priceSource, ...(requireExactProduct ? { productMatch } : {}) };
 }
 
 /**
@@ -708,7 +736,7 @@ export async function postMembershipInvoiceForJob(job) {
   const { tenantId, applicationId, memberId, profileId, docNo } = job;
   // Get income code and annual fee (from pricing if available)
   // Wrap in global limiter to prevent connection pool exhaustion
-  const { incomeCode, annualFee } = await globalDBLimiter(async () => {
+  const { incomeCode, annualFee, priceSource, productMatch } = await globalDBLimiter(async () => {
     return await getMembershipPricing({
       categoryName: job.categoryName,
       subscriptionDetails: job.subscriptionDetails || {},
@@ -717,10 +745,14 @@ export async function postMembershipInvoiceForJob(job) {
       profileId,
       applicationId,
       referenceIsoDate: job.postingDate,
+      requireExactProduct: true,
     });
   });
 
-  if (annualFee === 0) {
+
+  // No fee only for a no-fee category or a catalogue price of 0: a 0 from the hard-coded fallback is a MISSING
+  // price (D7, owner 2027-01-02: legitimate zero-priced catalogue entries are distinguished from missing prices).
+  if (annualFee === 0 && (priceSource === "no_fee_category" || priceSource === "catalogue")) {
     logger.info(
       { applicationId, memberId, categoryName: job.categoryName, annualFee, incomeCode, docNo },
       "Skipping invoice creation for no-fee membership category"
@@ -744,7 +776,19 @@ export async function postMembershipInvoiceForJob(job) {
       { applicationId, memberId, docNo, existingInvoiceId: existingInvoice._id },
       "Invoice already exists - skipping creation (idempotency check)"
     );
-    return { result: "already_invoiced", docNo: existingInvoice.docNo, annualFee };
+    return { result: "already_invoiced", docNo: existingInvoice.docNo, annualFee: priceSource === "catalogue" ? annualFee : null };
+  }
+
+  // D7 (P1, owner 2027-01-02): nothing is posted below except at a catalogue price. A no-fee
+  // category and an invoice that already exists are settled above (neither posts anything).
+  // getMembershipPricing falls back to a hard-coded default fee (EUR 500.00 for most categories) when no product or
+  // price row matches; that amount is never invoiced. The job waits for pricing instead (the runner rechecks it
+  // without using up an attempt, see services/memberInvoiceJob.service.js) and finance is alerted.
+  if (priceSource !== "catalogue" && priceSource !== "no_fee_category") {
+    throw Object.assign(
+      new Error(`no catalogue price for membership category "${job.categoryName ?? ""}" on ${job.dateJoined ?? "the start date"} (product match: ${productMatch ?? "n/a"}) - invoice not posted`),
+      { code: MEMBER_INVOICE_PRICE_MISSING, awaitingPricing: true, productMatch },
+    );
   }
 
   logger.info(

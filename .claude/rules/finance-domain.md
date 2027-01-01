@@ -41,8 +41,14 @@ release blocker, owner 2027-01-01; fix pending approval): each membership invoic
 stored; posting date and docNo fixed at intake; retried by an in-service sweep on a stored schedule, frozen for finance
 review on a 4xx refusal or when its attempts are used up (never resumed automatically); at most one invoice. Same
 mechanism as the event-refund jobs (D2). Invoices lost before the fix are not recreated. Matrix:
-`src/tests/memberInvoiceRecovery.test.mjs`. Still open: D6 (the credit claim after the invoice is best effort) and D7
-(a missing catalogue price invoices a default fee) in `docs/design/CONSUMER_REDELIVERY_DEFECTS.md`.
+`src/tests/memberInvoiceRecovery.test.mjs`. D7 (P1, owner 2027-01-02; fix pending approval): a
+membership invoice is posted only at a catalogue price; without one the job waits for pricing (alert
+`MEMBER_INVOICE_PRICING_MISSING`, rechecked every `MEMBER_INVOICE_PRICING_RECHECK_MS`, 1 h, without using up an
+attempt, never frozen for it) and posts once the price exists; a no-fee category and an existing invoice are settled
+first. Matrix: `src/tests/memberInvoicePricing.test.mjs`. Still open in `docs/design/CONSUMER_REDELIVERY_DEFECTS.md`:
+D6 (P1: the credit claim after the invoice is best effort; a failure leaves a paid member owing), D8 (category changes
+post default-fee differences), D9 (the application payment guard accepts the default fee), D10 (income code defaults
+to 4000).
 `journalAdjustment.service.js` + `journalAdjustment.model.js` handle manual finance-team GL
 adjustments (draft → approved workflow, like credit notes). See the `membership-finance-processing`
 skill for the full finance policy/workflow reference and `JOURNAL_ENTRIES_GUIDE.md` in this repo for

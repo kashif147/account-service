@@ -657,7 +657,8 @@ test("H29-A resolveEventTenant: envelope wins, data fallback, mismatch flagged +
 
 test("H29-B current.updated with tenant only on the envelope prices in that tenant (Tenant A)", async () => {
   const productFilters = [];
-  const r1 = patch(Product, { findOne: (f) => (productFilters.push(f), q(null)) });
+  // D7: the invoice path looks the product up with find (exact match, one product); both are captured
+  const r1 = patch(Product, { findOne: (f) => (productFilters.push(f), q(null)), find: (f) => (productFilters.push(f), q([])) });
   const r2 = patch(CoA, { findOne: () => q({ code: "4000" }) });
   const r3 = patch(GLTransaction, { findOne: () => q({ _id: "existing-invoice" }) });
   try {
@@ -675,7 +676,7 @@ test("H29-B current.updated with tenant only on the envelope prices in that tena
 
 test("H29-B2 current.updated with envelope A but data B is quarantined, nothing priced or posted (Phase 2B-P2 B7)", async () => {
   let touched = 0;
-  const r1 = patch(Product, { findOne: () => (touched++, q(null)) });
+  const r1 = patch(Product, { findOne: () => (touched++, q(null)), find: () => (touched++, q([])) });
   const r3 = patch(GLTransaction, { findOne: () => (touched++, q(null)) });
   try {
     await assert.rejects(
@@ -695,7 +696,7 @@ test("H29-B2 current.updated with envelope A but data B is quarantined, nothing 
 
 test("H29-C current.updated with no tenant anywhere does not bill tenantless", async () => {
   let touched = 0;
-  const r1 = patch(Product, { findOne: () => (touched++, q(null)) });
+  const r1 = patch(Product, { findOne: () => (touched++, q(null)), find: () => (touched++, q([])) });
   const r3 = patch(GLTransaction, { findOne: () => (touched++, q(null)) });
   try {
     await handleMemberCreated({ data: { subscriptionId: "sub-1", memberId: "M-A" } }, memInvoiceDeps());

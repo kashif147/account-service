@@ -115,12 +115,16 @@ test("D5: the ledger is unavailable at the first attempt -> no invoice yet, the 
 
 test("D5: a database error while pricing -> retried; the invoice is posted on the retry", async () => {
   const ev = event();
+  // the first product lookup fails, whichever query pricing uses (D7: the invoice path uses find)
   const real = Product.findOne;
+  const realFind = Product.find;
   let failed = false;
-  Product.findOne = function (...a) {
+  const failOnce = (orig) => function (...a) {
     if (!failed) { failed = true; throw new Error("connection reset while pricing (fictional)"); }
-    return real.apply(this, a);
+    return orig.apply(this, a);
   };
+  Product.findOne = failOnce(real);
+  Product.find = failOnce(realFind);
   try {
     const d = deps();
     await listener.handleMemberCreated(ev, d);
@@ -130,6 +134,7 @@ test("D5: a database error while pricing -> retried; the invoice is posted on th
     assert.equal(await invoicesOf(ev), 1);
   } finally {
     Product.findOne = real;
+    Product.find = realFind;
   }
 });
 
