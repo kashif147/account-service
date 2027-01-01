@@ -688,6 +688,9 @@ function refundDeps({ payments: paymentDocs = {}, refundedTotal = 0 } = {}) {
       }),
       postBalancedJournal: async () => ({ docNo: "RFD-EVT-refund-1" }),
       logger: { info() {}, warn() {}, error() {} },
+      // the unique event-cancellation key index (P0, 2026-12-31): confirmed here (its behaviour is tested on a
+      // real replica set in eventCancellationRefundIdempotency.test.mjs)
+      ensureRefundKeyIndex: async () => true,
     },
   };
 }
