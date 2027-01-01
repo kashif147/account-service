@@ -170,6 +170,19 @@ test("a Refund created before the key existed (reason only, posted) is still fou
   assert.equal((await refundsOf(p)).length, 1);
 });
 
+test("a Refund created before the key existed WITHOUT a ledger outcome is historical: reported, never posted automatically", async () => {
+  const p = await newPayment({ mode: "external" });
+  const errors = [];
+  await Refund.create({ tenantId: TENANT, paymentId: p._id, mode: "external", amount: 5000, currency: "eur", metadata: new Map([["reason", "event_cancellation"]]) });
+  const deps = { ...barrierDeps(1).deps, Refund, logger: { ...silent, error: (o) => errors.push(o) } };
+  const out = await svc.processEventCancellationRefunds(payloadFor(p), deps);
+  assert.equal(out.results[0].reason, "already_refunded_gl_unconfirmed");
+  assert.ok(errors.some((e) => e?.alert === "EVENT_REFUND_LEDGER_UNCONFIRMED"));
+  assert.equal((await refundsOf(p)).length, 1);
+  assert.equal(await GL.countDocuments({ tenantId: TENANT, docNo: { $regex: /^RFD-EVT-/ } }), 0);
+  assert.equal((await Payment.findById(p._id).lean()).status, "succeeded", "nothing changed");
+});
+
 test("fail closed: with the unique key not confirmed nothing is refunded (no Refund, no Stripe call) and the message is retried (thrown)", async () => {
   const p = await newPayment({ mode: "stripe" });
   let stripeCalled = false;

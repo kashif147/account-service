@@ -62,12 +62,23 @@ async function applyPaymentRefundStatus({ tenantId, payment, deps }) {
  * The payment already has its event-cancellation Refund (a redelivery, or a concurrent copy created it first).
  * Ledger entry posted: nothing to do. Never attempted (glStatus unset: a crash between the Refund and its
  * ledger entry, or the other copy is still posting): complete it under the same docNo, which posts it once.
- * A posting that was refused (gl_failed) is left for finance, as before (it may have been handled by hand).
+ * A posting that was refused (gl_failed) is left for finance, as before (it may have been handled by hand), and so
+ * is a Refund from before the key without a ledger outcome.
  */
 async function completeExistingRefund({ tenantId, registrationId, existing, deps }) {
   const refundId = String(existing._id);
   if (existing.glStatus === "posted") return { registrationId, refundId, skipped: true, reason: "already_refunded" };
   if (existing.glStatus === "gl_failed") return { registrationId, refundId, skipped: true, reason: "already_refunded_gl_failed" };
+  // A Refund recorded before the key existed (created by an earlier image) without a ledger outcome is historical:
+  // finance may have handled it by hand, so it is reported, never posted automatically (no automatic correction of
+  // historical records). Only a Refund this code created (it carries the key) is completed.
+  if (!existing.eventCancellationKey) {
+    deps.logger.error(
+      { alert: "EVENT_REFUND_LEDGER_UNCONFIRMED", tenantId, registrationId, refundId },
+      "Event cancellation refund: earlier Refund without a ledger outcome - not posted automatically, finance to review",
+    );
+    return { registrationId, refundId, skipped: true, reason: "already_refunded_gl_unconfirmed" };
+  }
   const payment = await deps.Payment.findOne({ _id: existing.paymentId, tenantId });
   if (!payment) {
     deps.logger.error({ tenantId, registrationId, refundId }, "Event cancellation refund: Refund without its Payment - ledger entry not completed");
@@ -356,7 +367,7 @@ export async function processEventCancellationRefunds(payload, deps = defaultDep
     deps.logger.error({ err: err?.message }, "event cancellation refund key index check failed");
   }
   if (!guardReady) {
-    deps.logger.error({ alert: "EVENT_REFUND_GUARD_UNCONFIRMED", tenantId, eventId }, "events.event.cancelled.v1: refund duplicate guard not confirmed - nothing refunded, message retried");
+    deps.logger.error({ alert: "EVENT_REFUND_GUARD_UNCONFIRMED", tenantId, eventId }, "events.event.cancelled.v1: refund duplicate guard not confirmed - nothing refunded; message retried by the consumer, then dead-lettered");
     throw new Error("EVENT_REFUND_GUARD_UNCONFIRMED");
   }
 
