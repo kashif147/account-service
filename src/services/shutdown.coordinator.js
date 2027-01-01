@@ -15,10 +15,10 @@
 //   4. stop-relay      the outbox relay stops (an event not yet published stays pending in the outbox)
 //   5. close-broker    the event system and the direct amqplib connection close
 //   6. close-database  the database connection closes
-// then the process exits: 0 when the drain completed, 1 when it timed out. A process killed before the end
+// then the log is flushed (at most 1 s) and the process exits: 0 when the drain completed, 1 when it timed out. A process killed before the end
 // (SIGKILL after the grace period) leaves at most one open payment transaction, which the server aborts; the
 // batch is then recovered by the lease (guarded retry), never posted twice.
-import logger from "../config/logger.js";
+import logger, { flushLogs } from "../config/logger.js";
 
 const DEFAULT_DRAIN_TIMEOUT_MS = 5000;
 let running = null;
@@ -90,6 +90,9 @@ export function shutdown(signal, { drainTimeoutMs, deps, exit = (code) => proces
       logger.error({ signal, err: err.message }, "[Shutdown] error");
       result.error = err.message;
     }
+    // Every log line out, in order, before the process ends (the last steps were lost or written out of order
+    // by the asynchronous log destination's exit-time flush; see config/logger.js). At most 1 s.
+    await flushLogs();
     exit(result.drained && !result.error ? 0 : 1);
     return result;
   })();
