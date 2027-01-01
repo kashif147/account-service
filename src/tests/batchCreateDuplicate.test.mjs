@@ -1471,6 +1471,41 @@ test("exclude-payments: a batch queued between the read and the update is not ch
   await BatchDetail.updateOne({ _id: id, tenantId: TA }, { $set: { batchStatus: "processed" } });
 });
 
+test("exclude-payments: a batch stamped by the maintenance lock between the read and the update is not changed (the fence is in the update's own filter)", { skip }, async () => {
+  const id = await batchOf("BR-EXCL-LOCKRACE", "excl-lockrace", 1);
+  const before = await exclRows(id);
+  const realFindOne = BatchDetail.findOne;
+  let raced = false;
+  BatchDetail.findOne = function (...a) {
+    const q = realFindOne.apply(this, a);
+    if (!raced && String(a[0]?._id) === String(id) && a[0]?.isDeleted === false && !q._mongooseOptions?.lean) {
+      raced = true;
+      return q.then(async (doc) => {
+        // the lock's stamp lands after the handler read the batch unstamped (raw driver, as the lock writes it)
+        await BatchDetail.collection.updateOne({ _id: doc._id }, { $set: { maintenanceLockId: "lock-race-test" } });
+        return doc;
+      });
+    }
+    return q;
+  };
+  let r;
+  try {
+    r = await excludeRows(id, [before.payments[0]]);
+  } finally {
+    BatchDetail.findOne = realFindOne;
+  }
+  assert.ok(raced, "the race was staged");
+  assert.deepEqual([r.status, r.json?.code], [503, "BATCH_MAINTENANCE"], JSON.stringify(r.json));
+  assert.deepEqual(await exclRows(id), before, "no payment moved");
+  // control: apart from the stamp, the batch still satisfied every other condition of the update, so the fence alone refused it
+  const raw = await BatchDetail.collection.findOne({ _id: new mongoose.Types.ObjectId(String(id)) });
+  assert.equal(raw.maintenanceLockId, "lock-race-test");
+  assert.match(String(raw.batchStatus), /^\s*pending\s*$/i);
+  assert.equal(raw.processingFailedAt ?? null, null);
+  assert.ok(raw.batchPayments.some((p) => String(p._id) === before.payments[0]));
+  await BatchDetail.collection.updateOne({ _id: raw._id }, { $set: { maintenanceLockId: null, batchStatus: "processed" } });
+});
+
 test("exclude-payments racing a process request: the job posts exactly the payments the batch held when queued, never an excluded one", { skip }, async () => {
   await settleOtherBatches();
   for (let round = 0; round < 5; round += 1) {
