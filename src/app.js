@@ -95,6 +95,7 @@ import { registerPaymentLinkWebhookHooks } from "./services/paymentLink.service.
 import {
   startAuthorisationExpiryCron,
 } from "./services/authorisationExpiry.cron.service.js";
+import { startEventRefundRecoveryCron } from "./services/eventCancellationRefund.service.js";
 
 const app = express();
 
@@ -141,6 +142,7 @@ registerPaymentLinkWebhookHooks();
 if (process.env.NODE_ENV !== "test") {
   startOutboxRelay();
   startAuthorisationExpiryCron();
+  startEventRefundRecoveryCron(); // durable event-cancellation refund jobs (retries and resumed claims)
 }
 
 // Graceful shutdown: one coordinator (services/shutdown.coordinator.js), registered by bin/account-service.js

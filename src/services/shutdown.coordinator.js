@@ -97,7 +97,7 @@ export function shutdown(signal, { drainTimeoutMs, deps, exit = (code) => proces
 }
 
 async function defaultDeps() {
-  const [cron, job, maint, dd, outbox, authExp, rabbitIndex, rabbitCfg, db] = await Promise.all([
+  const [cron, job, maint, dd, outbox, authExp, rabbitIndex, rabbitCfg, db, evRefund] = await Promise.all([
     import("./batch.processing.cron.service.js"),
     import("./batch.process.job.service.js"),
     import("./batch.maintenance.service.js"),
@@ -107,11 +107,13 @@ async function defaultDeps() {
     import("../rabbitMQ/index.js"),
     import("../config/rabbit.js"),
     import("../config/db.js"),
+    import("./eventCancellationRefund.service.js"),
   ]);
   return {
     stopSchedulers: async () => {
       dd.stopDirectDebitPrepareCron();
       authExp.stopAuthorisationExpiryCron();
+      evRefund.stopEventRefundRecoveryCron(); // a job it is running keeps its claim; its lease lets the next run resume it
       job.requestBatchShutdown();
     },
     drainBatch: () => cron.drainBatchProcessing({ timeoutMs: 0 }),
