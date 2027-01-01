@@ -1,7 +1,9 @@
 # Batch maintenance lock and single shutdown coordinator
 
-Status: implemented on a review branch (stacked on the guarded-recovery PR). Not deployed. Sections 7-9 and
-proposal D are **proposals for separate approval**: nothing in them is implemented.
+Status: implemented on a review branch (stacked on the guarded-recovery PR). Not deployed. The owner's direction of
+2026-12-31 for proposals A-D (design guidance, not implementation, merge or deployment approval) is prepared as
+separate review PRs stacked on this one: A (section 7), the legacy fence (section 7b), B (section 8), C (section 9),
+D (finding 6.1). Each section describes what its own PR adds; none of it is in effect without that PR.
 
 **Not met by this change (owner requirement, 2026-12-30): "the legacy service cannot receive new processing work
 during rollback".** The rollback image (1dcceb0) does not know the guard or the stamp: under the lock it still claims
@@ -197,17 +199,56 @@ under the old protocol (random docNo, no per-payment key). Options:
 4. **Receipts:** a counts-only, write-once receipt for every step (as the freeze script does).
 5. **No record changes:** no record is corrected, deleted or reversed by any step.
 
-## 9. PROPOSAL C: impact on outstanding broker messages (for approval; not implemented)
+## 9. Broker messages at shutdown (proposal C, IMPLEMENTED in its own PR, owner direction 2026-12-31)
+
+Owner direction: stop accepting new broker messages and safely drain outstanding message handlers.
+
+What happens to messages (unchanged by C):
 
 - **Trigger messages during maintenance:** the consumer runs the job, gets `BATCH_MAINTENANCE`, sends no completion
-  event and acks the message. The batch stays queued, and the cron claims it after the release. Nothing is lost and
-  nothing is processed twice.
-- **Unacked trigger messages at shutdown:** redelivered after the restart. The claim is a compare-and-set on
-  `queued`, so a redelivery processes nothing twice.
-- **During a rollback to 1dcceb0:** its consumer processes queued batches from redelivered or new trigger messages.
-  This is covered by proposal A.
-- **Proposal:** count in-flight consumer handlers of every queue in the drain, and cancel consumption before draining,
-  so a consumer is stopped only with zero unacknowledged messages. This needs a consumer-cancel hook in
-  rabbitmq-middleware (its own repository, separate approval).
-- **Proposal:** for finding 6.4, map a consumer-path result with `recoveryScheduled` to no completion event, as the
-  cron path does.
+  event and acks. The batch stays queued; the cron claims it after the release.
+- **Unacked messages at a stop:** redelivered after the restart. The batch claim is a compare-and-set, so a
+  redelivered trigger processes nothing twice; other consumers rely on their own idempotency. A redelivery does not
+  prove the first delivery caused no side effect, which is why C stops a consumer only with no handler running.
+- **Rollback to 1dcceb0:** its consumer can claim only what is queued; sections 7 and 7b.
+
+What C adds (`src/rabbitMQ/consumerDrain.js`, installed on this service's middleware consumer instance; the
+middleware package is unchanged):
+
+- the coordinator's step `stop-consuming` (right after the batch stop is requested, before the drain waits) cancels
+  every consumer: the broker delivers no new message to this process;
+- in-flight handlers are counted and the drain waits for them (`deliveries` in the busy report, within
+  `SHUTDOWN_DRAIN_TIMEOUT_MS`); a delivery arriving after the stop is nacked with requeue, never handled;
+- if the drain times out with a handler still running, the process exits 1 and that message, unacknowledged, is
+  redelivered by the broker; a redelivery does not prove the first run caused no side effect;
+- the middleware's retry (ack, then republish after 5 / 10 / 15 s from an in-process timer, lost on exit) is replaced
+  for this instance: during a stop a failed message is nacked with requeue instead; retries already waiting are
+  republished at once by the step `flush-retries` before the broker connection closes;
+- refuses to install (alert `CONSUMER_DRAIN_UNAVAILABLE`) if the middleware's consumer lacks the methods it wraps.
+
+Tested against a real (throwaway) broker with handlers in progress (`scripts/test/consumer-drain-broker.mjs`, 2026-12-31):
+an in-flight handler finishes inside the drain and is acked before the connection closes (no redelivery); a message
+published after `stop-consuming` is not taken by the stopping process; on a drain timeout with the side effect done
+but the ack pending the message is redelivered after the restart: a non-idempotent handler repeats its side effect,
+an idempotent one (as the batch trigger's claim) does not; a retry waiting at the stop is republished by
+`flush-retries` and handled after the restart, while without the drain it is lost; a handler failing during the stop
+is nacked with requeue and handled once after the restart. Which of this service's handlers are idempotent under
+redelivery (code reading, 2026-12-31; pre-existing, recorded, NOT changed here):
+
+| Handler | Redelivery |
+|---|---|
+| ledger postings of the membership invoice / pro-rata / claim, category change and batch protocol 2 consumers | not duplicated, sequential or concurrent: fixed docNo, `postBalancedJournal` returns the existing entry under the unique `{tenantId, docNo}` index (exception: two concurrent membership copies straddling 1 January, the index covers one year's docNo) |
+| `batch.process.requested.v1` | GL once (claim compare-and-set); its `batch.process.completed.v1` is sent again: "already processed" after completion, or a false "failed" after a mid-run crash for a batch that guarded recovery will resume |
+| `events.event.cancelled.v1` | sequential redelivery skipped (Refund read first); two copies running at once (two instances or a duplicate publish) on the manual (non-Stripe) path can each create a Refund and a ledger entry (read-then-create, docNo from the new Refund id, no unique index behind the read); a crash after the Refund is created skips its ledger entry on redelivery (lost, not duplicated) |
+| `members.subscription.current.updated.v1` | idempotent sequentially; a crash between the invoice and the pro-rata posting loses the pro-rata for good |
+| payment link, provisioning step | outcome events sent again on purpose, same event key |
+| user, product / pricing sync | upserts: idempotent; a stale redelivery can overwrite newer data |
+
+Several of these guards rely on unique indexes that are only declared in schemas (`autoIndex` is off in production);
+only the GL, outbox and batch-posting indexes are confirmed by the ledger gate. Each item is a separate fix for the
+owner to prioritise.
+
+Disclosed: the retry change is an account-side override of the middleware's behaviour; the same fix in
+rabbitmq-middleware (its own repository, separate approval) would cover every service. The consumer-path mapping of
+`recoveryScheduled` (finding 6.4) is not changed here.
+

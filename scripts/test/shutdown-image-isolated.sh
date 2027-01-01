@@ -152,7 +152,7 @@ if [ -n "$BROKER_IMAGE" ]; then
   echo "broker connections after stop: $AFTER; accepted: $ACCEPTED; clean closes: $CLEAN; abrupt closes: $ABRUPT" | tee -a "$OUT/run.txt"
   [ "$AFTER" = "0" ] && [ "$CLEAN" -gt 0 ] && [ "$CLEAN" = "$ACCEPTED" ] && [ "$ABRUPT" = "0" ] || BROKER_OK=false
 fi
-EXPECTED="stop-accepting stop-schedulers drain drained stop-relay close-broker close-database exit "
+EXPECTED="stop-accepting stop-schedulers stop-consuming drain drained flush-retries stop-relay close-broker close-database exit "
 if [ "$CODE" = "0" ] && [ "$STEPS" = "$EXPECTED" ] && [ $((T1 - T0)) -lt "$GRACE" ] && [ "$BROKER_OK" = true ]; then
   echo "verdict: PASS (SIGTERM reached node through the image's entry point; coordinator completed inside the grace period)" | tee -a "$OUT/run.txt"
   exit 0

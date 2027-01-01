@@ -8,6 +8,7 @@ import {
 } from "@projectShell/rabbitmq-middleware";
 
 import logger from "../config/logger.js";
+import { installConsumerDrain } from "./consumerDrain.js";
 import { assertExchangeBindable } from "./exchangeGuard.js";
 import bizLogger from "../config/bizLogger.js";
 import { createRabbitStructuredLogHandlers } from "@projectShell/logging-lib";
@@ -81,6 +82,8 @@ export async function initEventSystem() {
     // here so routing never depends on which middleware commit a build resolves. Same values
     // as rabbitmq-middleware src/publisher.js exchangeMapping.
     publisher.setExchangeMapping?.(PAYMENT_LINK_EXCHANGE_MAPPING);
+    // proposal C: counted deliveries, tracked retries, cancel at shutdown (before any consumer starts)
+    installConsumerDrain(consumer);
     logger.info("Event system initialized with middleware");
   } catch (error) {
     logger.error({ error: error.message }, "Failed to initialize event system");

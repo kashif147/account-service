@@ -682,7 +682,9 @@ test("coordinator: one sequence however often it is triggered, in order, waits f
   const deps = {
     stopSchedulers: async () => order.push("stop-schedulers"),
     drainBatch: async () => order.push("drain-batch"),
-    busy: () => ({ batchWork: busy, ddPrepare: false }),
+    stopConsuming: async () => order.push("stop-consuming"),
+    busy: () => ({ batchWork: busy, ddPrepare: false, deliveries: 0 }),
+    flushRetries: () => (order.push("flush-retries"), 0),
     stopRelay: async () => order.push("stop-relay"),
     closeBroker: async () => order.push("close-broker"),
     closeDatabase: async () => order.push("close-database"),
@@ -695,7 +697,7 @@ test("coordinator: one sequence however often it is triggered, in order, waits f
   assert.equal(p1, p2, "one sequence");
   const res = await p1;
   assert.equal(res.drained, true);
-  assert.deepEqual(order, ["stop-schedulers", "drain-batch", "work-finished", "stop-relay", "close-broker", "close-database"]);
+  assert.deepEqual(order, ["stop-schedulers", "drain-batch", "stop-consuming", "work-finished", "flush-retries", "stop-relay", "close-broker", "close-database"]);
   assert.deepEqual(exits, [0]);
 
   // timeout: work never finishes; every connection is closed and the exit code is 1
@@ -709,7 +711,7 @@ test("coordinator: one sequence however often it is triggered, in order, waits f
   assert.equal(res2.timedOut, true);
   assert.ok(Date.now() - t0 < 2000);
   assert.deepEqual(closed, ["all"]);
-  assert.deepEqual(order, ["stop-schedulers", "drain-batch", "stop-relay", "close-broker", "close-database"]);
+  assert.deepEqual(order, ["stop-schedulers", "drain-batch", "stop-consuming", "flush-retries", "stop-relay", "close-broker", "close-database"]);
   assert.deepEqual(exits, [0, 1]);
   coord.resetShutdownForTests();
 });
@@ -763,7 +765,7 @@ test("SIGTERM (real signal, real entry point) mid-batch: the batch stops at a pa
   const log = svc.log();
   assert.equal(exit.code, 0, log.slice(-4000));
   assert.ok(elapsed < 10000, `exited in ${elapsed} ms`);
-  assert.deepEqual(stepsOf(log), ["stop-accepting", "stop-schedulers", "drain", "drained", "stop-relay", "close-broker", "close-database", "exit"]);
+  assert.deepEqual(stepsOf(log), ["stop-accepting", "stop-schedulers", "stop-consuming", "drain", "drained", "flush-retries", "stop-relay", "close-broker", "close-database", "exit"]);
   const iBroker = log.indexOf("[Shutdown] step close-broker");
   const iDb = log.indexOf("[Shutdown] step close-database");
   assert.ok(log.indexOf("Event system shutdown complete", iBroker) > iBroker, "event system closed after close-broker");
@@ -791,7 +793,7 @@ test("SIGTERM while idle: the same steps, exit 0 at once", async () => {
   const exit = await svc.exited;
   assert.equal(exit.code, 0, svc.log().slice(-3000));
   assert.ok(Date.now() - t0 < 5000);
-  assert.deepEqual(stepsOf(svc.log()), ["stop-accepting", "stop-schedulers", "drain", "drained", "stop-relay", "close-broker", "close-database", "exit"]);
+  assert.deepEqual(stepsOf(svc.log()), ["stop-accepting", "stop-schedulers", "stop-consuming", "drain", "drained", "flush-retries", "stop-relay", "close-broker", "close-database", "exit"]);
 });
 
 test("SIGTERM with a payment that outlasts the drain timeout: exit 1 (logged), the open transaction commits nothing after the process is gone, and the interrupted batch is recovered and completed every payment once", async () => {
