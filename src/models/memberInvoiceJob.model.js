@@ -59,6 +59,11 @@ const MemberInvoiceJobSchema = new Schema(
       result: { type: String, default: null }, // invoiced | already_invoiced | no_fee
       docNo: { type: String, default: null },
       annualFee: { type: Number, default: null }, // cents
+      // D6: the application credit claim step (claimed | already_claimed | none | not_applicable), its own docNo
+      creditClaim: {
+        result: { type: String, default: null },
+        docNo: { type: String, default: null },
+      },
     },
     completedAt: { type: Date, default: null },
     frozenAt: { type: Date, default: null },

@@ -855,6 +855,60 @@ export async function postMembershipInvoiceForJob(job) {
 }
 
 /**
+ * D6 (P1, owner 2027-01-02): the application credit claim as a durable step of the membership invoice job.
+ * Before, the claim ran after the job completed, best effort: a failure was logged and the message acknowledged, so a
+ * member who had paid before approval kept the invoice debt with no available credit (shown offline: EUR 326 owed,
+ * 0 credit). Its own idempotency key is the claim journal's deterministic docNo CLAIM-<applicationId> (unique per
+ * tenant; checked before posting, and postBalancedJournal returns the entry for a known docNo), independent of the
+ * invoice's docNo, so a claim retry never posts the invoice again (the invoice step finds its own docNo first).
+ * Outcomes: claimed | already_claimed | none (no credit entry: no payment before approval, a definitive success, never
+ * retried) | not_applicable (no applicationId). A 4xx refusal freezes the job for finance review; anything else is
+ * thrown, so the job retries on its stored schedule (never swallowed).
+ */
+export async function claimApplicationCreditForJob(job, { claim = claimApplicationCredit } = {}) {
+  const { tenantId, applicationId, memberId } = job;
+  if (!applicationId || !memberId) return { result: "not_applicable", docNo: null };
+  const docNo = `CLAIM-${applicationId}`;
+  const existing = await globalDBLimiter(() => GLTransaction.findOne({ tenantId, docNo }).lean());
+  if (existing) return { result: "already_claimed", docNo };
+  let created = null;
+  let failure = null;
+  const req = { tenantId, ctx: { tenantId }, body: { date: job.postingDate, docNo, applicationId, memberId, bucket: "current" } };
+  const res = { created: (data) => { created = data ?? {}; }, status: () => res, json: () => {} };
+  await claim(req, res, (err) => { failure = err || null; });
+  if (failure) {
+    const msg = String(failure.message || failure);
+    if (/No credit entry found/.test(msg)) return { result: "none", docNo: null };
+    if (failure.code === 11000 || /E11000|duplicate/i.test(msg)) {
+      const now = await globalDBLimiter(() => GLTransaction.findOne({ tenantId, docNo }).lean());
+      if (now) return { result: "already_claimed", docNo };
+    }
+    throw Object.assign(new Error(`application credit claim failed: ${msg}`), { status: failure.status ?? failure.statusCode });
+  }
+  if (created == null) throw new Error("application credit claim gave no outcome");
+  return { result: created.existing ? "already_claimed" : "claimed", docNo };
+}
+
+/** The invoice job's work: the invoice, then (once the invoice exists or none is due) the credit claim (D6). */
+export async function postMembershipInvoiceAndClaimForJob(job, deps = {}) {
+  const invoice = await postMembershipInvoiceForJob(job);
+  const creditClaim = await claimApplicationCreditForJob(job, deps);
+  return { ...invoice, creditClaim };
+}
+
+/** After the job completed (the claim is in the job, D6): keep the application's refunds with the member (best effort). */
+async function relinkRefundsAfterClaim({ tenantId, applicationId, memberId }) {
+  if (!applicationId || !memberId) return;
+  try {
+    await associateRefundsWithMember({ tenantId, applicationId, memberId });
+    await relinkRefundGlFromApplicationToMember({ applicationId, memberId, tenantId });
+    await relinkPostedRefundGlFromRefundDocuments({ tenantId, applicationId, memberId });
+  } catch (err) {
+    logger.warn({ tenantId, applicationId, memberId, error: err.message }, "Failed to relink refund GL / materialized balances to member");
+  }
+}
+
+/**
  * Claims the application credit for the member (only once the membership invoice exists or none is due) and keeps
  * the application's refunds with the member. Best effort, as before (a failure is logged, never retried here).
  */
@@ -1047,8 +1101,12 @@ async function claimCreditAndRelink({ tenantId, applicationId, memberId }) {
 export const defaultMemberInvoiceDeps = {
   ...memberInvoiceJobDefaults,
   logger,
-  work: (job) => postMembershipInvoiceForJob(job),
-  afterInvoice: (job) => claimCreditAndRelink({ tenantId: job.tenantId, applicationId: job.applicationId, memberId: job.memberId }),
+  // D6: the credit claim is a step of the job (retried, never swallowed)
+  work: (job) => postMembershipInvoiceAndClaimForJob(job),
+  afterInvoice: (job) => relinkRefundsAfterClaim({ tenantId: job.tenantId, applicationId: job.applicationId, memberId: job.memberId }),
+  // a message for a job completed BEFORE this change (or whose applicationId arrived later): the previous
+  // best-effort claim, unchanged (not a new automatic correction; idempotent by CLAIM-<applicationId>)
+  afterCompletedMessage: (job) => claimCreditAndRelink({ tenantId: job.tenantId, applicationId: job.applicationId, memberId: job.memberId }),
 };
 
 /**
@@ -1137,7 +1195,8 @@ export async function handleMemberCreated(payload, deps = defaultMemberInvoiceDe
   try {
     if (job.status === "completed") {
       // The invoice exists (or none is due): a later message only claims the application credit.
-      if (deps.afterInvoice) await deps.afterInvoice({ ...job, applicationId: applicationId ?? job.applicationId, memberId: String(memberId) });
+      const later = deps.afterCompletedMessage ?? deps.afterInvoice;
+      if (later) await later({ ...job, applicationId: applicationId ?? job.applicationId, memberId: String(memberId) });
     } else if (job.status === "review") {
       (deps.logger || logger).error(
         { alert: "MEMBER_INVOICE_REVIEW_PENDING", tenantId, jobId: String(job._id), invoiceKey: job.invoiceKey, docNo: job.docNo, frozenCode: job.frozenCode },
