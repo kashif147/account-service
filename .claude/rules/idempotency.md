@@ -178,9 +178,13 @@ every BatchDetail write carries `maintenanceLockId: null` in its filter (schema 
 routes answer 503 `BATCH_MAINTENANCE` (wrapper `batchWriteRoute`, also counts in-flight writes for the
 acknowledgement, from before its guard read); a handler reached past that check on a stamped batch answers the
 same and changes no batch. Without transaction support creation and queueing are 503 `BATCH_TRANSACTIONS_UNAVAILABLE`. Uncertain commits: creation reconciled by idempotency key, queueing by `queueRequestId`, claims by
-claim id (503 / code `BATCH_OUTCOME_UNCERTAIN` when not found). Queued batches are never moved back to pending.
+claim id (503 / code `BATCH_OUTCOME_UNCERTAIN` when not found). Queued batches are never moved back to pending automatically: only
+`batch-maintenance.js requeue-queued` (proposal A, while locked under its lock id, only when `findPostedTraces` finds
+nothing, compare-and-set, audited in `maintenanceRequeues[]`; a batch with traces or an unreadable check stays queued,
+exit 4), and the freeze refuses while any batch is queued.
 Matrix: `src/tests/batchMaintenanceLock.test.mjs` (incl. real SIGTERM to the real entry point). The rollback image
-does not know the lock (design doc, proposals A-D).
+does not know the lock: after A it finds no queued batch, but it still queues and processes new work submitted to
+it (tested) unless the legacy fence (design doc section 7b, a separate PR) is installed.
 Rollback: docs/design/BATCH_POSTING_ROLLBACK_PLAN.md; before running an earlier image, `scripts/batch-rollback-freeze.js` (dry run by default; `--apply --expect-db --lock-id --from-image --to-image`, service stopped; `--apply` is refused unless batch maintenance is locked under that `--lock-id`, and its writes go through the raw driver with the lock's stamp in each filter; refuses while an old-protocol batch is in progress) freezes validation-failed batches (marker) and protocol-2 batches in progress (failed + marker + reconciliation) and writes a counts-only receipt. Races: it refuses (nothing changed) while a batch has progress inside the lease (not waiting for a retry) or while any write reaches `batchdetails` / `batchPaymentPostings` during a quiet window (`--quiet-ms`, default 90 s, at least two cron intervals); after the freeze a second window: any write makes the run incomplete (exit 4, no receipt). It connects without `connectDB`, so it creates no index or collection. `scripts/test/rollback-image-isolated.sh` (prepared; needs owner approval to run) runs the same matrix inside the exact deployed image on an internal docker network with a throwaway replica set. A recovery state without the protocol marker is never retried and is frozen by the lease recovery like a legacy batch. Matrix: `src/tests/batchRollbackCompat.test.mjs` runs the rollback image's own code (1dcceb0, tree checked) in a child process against those states. An uncertain commit
 is resolved by the posting key. Counts come from the posting state; `processed` only when posted + rejected =
 payments and the batch reconciles with the ledger (`checkBatchPostingIntegrity`, also run before posting).

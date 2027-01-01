@@ -102,6 +102,11 @@ export async function rollbackFreeze({ apply = false, lockId = null, now = new D
     result.refused = `${legacy} batch(es) in progress under the old protocol: the drain is incomplete; nothing changed`;
     return result;
   }
+  // proposal A: the earlier image claims every queued batch, so none may remain (requeue-queued first)
+  if (result.queued > 0) {
+    result.refused = `${result.queued} queued batch(es): an earlier image would process them; run "batch-maintenance.js requeue-queued" first (only batches with no posting traces are returned to pending); nothing changed`;
+    return result;
+  }
 
   for (const b of vf) {
     const r = await BatchDetail.collection.updateOne(

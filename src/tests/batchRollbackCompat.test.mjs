@@ -154,6 +154,10 @@ async function lockForFreeze() {
   return lockId;
 }
 const unlock = async (lockId) => assert.equal((await maint.releaseLock({ lockId, by: "test" })).ok, true);
+const runMaint = (args) => {
+  const r = spawnSync(process.execPath, [path.join(repo, "scripts/batch-maintenance.js"), ...args], { cwd: repo, env: freezeEnv(), encoding: "utf8", timeout: 60000 });
+  return { status: r.status, out: parseOut(r.stdout || ""), stderr: r.stderr || "" };
+};
 const rawSet = (b, set) => BatchDetail.collection.updateOne({ _id: b._id }, { $set: { ...set, updatedAt: new Date() } });
 // a batch created by a writer that does not know the lock (as the rollback image would create it)
 const rawNewBatch = () => BatchDetail.collection.insertOne({ tenantId: TENANT, type: BATCH_TYPE, referenceNumber: `RB-RAW-${++seq}`, batchStatus: "pending", isDeleted: false, batchPayments: [], createdAt: new Date(), updatedAt: new Date() });
@@ -215,7 +219,7 @@ async function validationFailed() {
 }
 
 // runs the rollback image's code against the shared database; returns what it observed
-function runRollbackImage(ids, { recoverAfterLease }) {
+function runRollbackImage(ids, { recoverAfterLease, queueFirst = true }) {
   const probe = path.join(wt, "rollback-probe.mjs");
   fs.writeFileSync(probe, `
 import mongoose from "mongoose";
@@ -231,7 +235,7 @@ const tenant = process.env.PROBE_TENANT;
 const ids = JSON.parse(process.env.PROBE_IDS);
 const out = { queue: {}, consumer: {}, afterClaims: {}, final: {} };
 const snap = async (id) => { const b = await BatchDetail.findById(id).select("batchStatus processingFailedAt processingClaimId").lean(); return { status: b.batchStatus, marker: b.processingFailedAt != null, claim: b.processingClaimId ?? null }; };
-for (const id of ids) {
+for (const id of (process.env.PROBE_SKIP_QUEUE === "1" ? [] : ids)) {
   let code = null;
   const res = { status(c) { code = c; return this; }, json() { return this; } };
   await ctrl.processBatchDetail({ user: { userType: "CRM", userId: "probe-staff", tenantId: tenant }, ctx: { tenantId: tenant }, tenantId: tenant, params: { batchDetailId: id } }, res);
@@ -263,6 +267,7 @@ process.exit(0);
       PROBE_TENANT: TENANT,
       PROBE_IDS: JSON.stringify(ids.map(String)),
       PROBE_RECOVER: recoverAfterLease ? "1" : "0",
+      PROBE_SKIP_QUEUE: queueFirst ? "0" : "1",
       LOG_LEVEL: "silent",
     },
     encoding: "utf8",
@@ -584,5 +589,80 @@ test("the lock does not stop the rollback image: it claims and processes a queue
   assert.equal(o.final[Q._id].status, "processed", "documented: the rollback image ignores the lock");
   assert.equal(await anyGl(Q), 2, "posted by the rollback image under its own protocol (each payment once: nothing was posted before)");
   assert.equal((await reload(Q)).maintenanceLockId, lockId, "the stamp is untouched by it");
+  await unlock(lockId);
+});
+
+test("proposal A: under the lock, queued batches with no posting traces return to pending (audited, dry run first); a batch with traces stays queued and the freeze refuses; the rollback image then claims nothing from its cron or a stale message", async () => {
+  await settle();
+  const Q1 = await newBatch({ amounts: [1300, 1400] });
+  const Q2 = await newBatch({ amounts: [1500] });
+  const QT = await newBatch({ amounts: [1600] }); // queued, but a posting trace exists: never returned
+  for (const b of [Q1, Q2, QT]) await BatchDetail.updateOne({ _id: b._id, tenantId: TENANT }, { $set: { batchStatus: "queued", queuedAt: new Date(), queueRequestId: `qr-${b._id}` } });
+  await BatchPaymentPosting.collection.insertOne({ tenantId: TENANT, batchDetailId: String(QT._id), paymentId: String(QT.batchPayments[0]._id), postingKey: `bp:v2:${QT._id}:${QT.batchPayments[0]._id}`, state: "posted", createdAt: new Date(), updatedAt: new Date() });
+  const base = ["--expect-db=batch_rollback_compat_dev", "--by=test-operator"];
+
+  // not locked: refused, dry run included
+  const notLocked = runMaint(["requeue-queued", ...base, "--lock-id=rq-not-locked"]);
+  assert.equal(notLocked.status, 3, notLocked.stderr);
+  const lockId = await lockForFreeze();
+  // dry run: counts, nothing changed
+  const dry = runMaint(["requeue-queued", ...base, `--lock-id=${lockId}`]);
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.equal(dry.out.result.queued, 3);
+  assert.equal(dry.out.result.eligible, 2);
+  assert.equal(dry.out.result.tracesFound, 1);
+  assert.equal(dry.out.result.returned, 0);
+  for (const b of [Q1, Q2, QT]) assert.equal((await reload(b)).batchStatus, "queued");
+  // --apply needs a reason
+  assert.equal(runMaint(["requeue-queued", "--apply", ...base, `--lock-id=${lockId}`]).status, 3);
+  // apply: the two clean ones return, audited; the traced one stays queued (incomplete, exit 4)
+  const ap = runMaint(["requeue-queued", "--apply", ...base, `--lock-id=${lockId}`, "--reason=rollback to the earlier image"]);
+  assert.equal(ap.status, 4, ap.stdout + ap.stderr);
+  assert.equal(ap.out.result.returned, 2);
+  for (const b of [Q1, Q2]) {
+    const now = await reload(b);
+    assert.equal(now.batchStatus, "pending");
+    assert.equal(now.queueRequestId, null);
+    assert.equal(now.maintenanceLockId, lockId, "still held by the lock");
+    assert.equal(now.maintenanceRequeues.length, 1);
+    assert.equal(now.maintenanceRequeues[0].priorQueueRequestId, `qr-${b._id}`);
+    assert.equal(now.maintenanceRequeues[0].by, "test-operator");
+    assert.equal(now.maintenanceRequeues[0].evidence, "findPostedTraces: none");
+  }
+  assert.equal((await reload(QT)).batchStatus, "queued");
+  assert.equal((await reload(QT)).maintenanceRequeues, undefined);
+
+  // the freeze refuses while a queued batch remains (the rollback cannot go ahead), nothing changed
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "as-freeze-receipt-"));
+  const fz = runFreezeScript(["--apply", "--expect-db=batch_rollback_compat_dev", `--lock-id=${lockId}`, "--from-image=sha256:a", "--to-image=sha256:b", QUIET, `--receipt=${path.join(dir, "r.json")}`]);
+  assert.equal(fz.status, 3, fz.stdout + fz.stderr);
+  assert.match(fz.out.refused, /1 queued batch\(es\)/);
+  assert.equal(fs.existsSync(path.join(dir, "r.json")), false, "no receipt");
+
+  // the rollback image's cron and a stale batch.process message (its consumer path) claim neither returned batch
+  const o = runRollbackImage([Q1._id, Q2._id], { recoverAfterLease: false, queueFirst: false });
+  for (const b of [Q1, Q2]) {
+    assert.equal(o.final[b._id].status, "pending", JSON.stringify(o));
+    assert.equal(o.consumer[b._id].success, false);
+    assert.equal(await anyGl(b), 0);
+    assert.equal(await v2Gl(b), 0);
+  }
+  // nor does the current code (a stale message after the release)
+  await BatchDetail.collection.updateOne({ _id: QT._id }, { $set: { batchStatus: "failed", processingFailedAt: new Date() } }); // finance's decision, simulated
+  await unlock(lockId);
+  const cur = await job.runBatchProcessing(String(Q1._id), TENANT, {});
+  assert.notEqual(cur.success, true);
+  assert.equal((await reload(Q1)).batchStatus, "pending");
+  assert.equal(await anyGl(Q1), 0);
+});
+
+test("proposal A does not cover work submitted through the rollback image itself: its queue endpoint queues a pending batch and processes it (closed only by the legacy fence or a gateway block, each a separate approval)", async () => {
+  await settle();
+  const P = await newBatch({ amounts: [1700] });
+  const lockId = await lockForFreeze();
+  const o = runRollbackImage([P._id], { recoverAfterLease: false });
+  assert.equal(o.queue[P._id], 202, JSON.stringify(o));
+  assert.equal(o.final[P._id].status, "processed", "documented gap: the earlier image processes new work submitted to it");
+  assert.equal(await anyGl(P), 1);
   await unlock(lockId);
 });
