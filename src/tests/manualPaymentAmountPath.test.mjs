@@ -15,6 +15,7 @@
 // from the sheet and stores / posts cents (unchanged; the limit applies to manual entries only). The CRM
 // drawer's request body is pinned in the CRM's manualPaymentAmount.contract test.
 import test from "node:test";
+import { seedBatchDetail } from "./helpers/seedBatchDetail.mjs";
 import assert from "node:assert";
 import fs from "node:fs";
 import os from "node:os";
@@ -123,7 +124,7 @@ const { processBatchViaJob } = await import("./helpers/processBatchViaJob.mjs");
 const year = new Date().getFullYear();
 let seq = 0;
 const newBatch = (referenceNumber) =>
-  BatchDetail.create({
+  seedBatchDetail(BatchDetail, {
     tenantId: TENANT,
     type: "deduction",
     batchDate: new Date(`${year}-03-01`),

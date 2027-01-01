@@ -14,6 +14,8 @@ import logger from "../config/logger.js";
 import { ensureLedgerIntegrity } from "./ledgerIntegrityGate.service.js";
 import { BATCH_VALIDATION_FAILED, findPostedTraces, legacyBatchLedgerEntries } from "./batch.validation.service.js";
 import { scheduleRecoveryOrFreeze } from "./batch.guardedRecovery.service.js";
+import { BatchMaintenanceError, MAINTENANCE_CODE, OUTCOME_UNCERTAIN_CODE, isStamped, isUncertainCommit, readMaintenanceState, registerRunsProbe, withBatchEntryGuard } from "./batch.maintenance.service.js";
+import { MAINTENANCE_FENCE } from "../models/batch.detail.model.js";
 
 // Graceful shutdown (c2): the running batch stops at the next payment boundary (no transaction left open)
 // and gets a guarded retry like any other interruption.
@@ -26,11 +28,15 @@ export function resetBatchShutdown() {
   shutdownRequested = false;
 }
 class BatchShutdownError extends Error {
-  constructor() {
-    super("graceful shutdown: stopped at a payment boundary");
+  constructor(message = "graceful shutdown: stopped at a payment boundary") {
+    super(message);
     this.name = "BatchShutdownError";
   }
 }
+// runs of this process (cron and consumer path): a maintenance acknowledgement reports whether any is running
+let activeRuns = 0;
+export const activeBatchRuns = () => activeRuns;
+registerRunsProbe(activeBatchRuns);
 import { publisher } from "../rabbitMQ/index.js";
 
 const PROCESS_BATCH_CHUNK_SIZE =
@@ -80,7 +86,21 @@ export async function publishBatchProgressEvent({
 /**
  * Background job: process batch detail chunks via in-process journal posting.
  */
-export async function runBatchProcessing(
+export async function runBatchProcessing(batchDetailId, tenantId = null, options = {}) {
+  activeRuns += 1;
+  try {
+    const result = await runBatchProcessingCounted(batchDetailId, tenantId, options);
+    // a run that lost its batch because maintenance stamped it reports maintenance, not a failure (no event)
+    if (result?.interrupted && !result.recoveryScheduled && !result.code && (await isStamped(batchDetailId))) {
+      return { ...result, success: false, code: MAINTENANCE_CODE, message: "batch maintenance: the batch is locked" };
+    }
+    return result;
+  } finally {
+    activeRuns -= 1;
+  }
+}
+
+async function runBatchProcessingCounted(
   batchDetailId,
   tenantId = null,
   options = {}
@@ -102,7 +122,14 @@ export async function runBatchProcessing(
   // later write of this run is conditional on it (`owned`), so once the batch has been classified as
   // interrupted (batch.recovery.service.js) this run can neither post on nor overwrite the outcome.
   const newClaimId = randomUUID();
-  let batch = alreadyClaimed
+  // shutting down: nothing new is claimed (the batch stays queued; the cron claims it after the restart)
+  if (shutdownRequested && !alreadyClaimed) {
+    return { success: false, processed: 0, failed: 0, code: "BATCH_SHUTDOWN_DEFERRED", message: "service shutting down: not claimed" };
+  }
+  // batch maintenance: the consumer path's claim is a guarded entry (it commits only while the guard is open)
+  let batch;
+  try {
+    batch = alreadyClaimed
     ? await BatchDetail.findOne({
         _id: batchDetailId,
         isDeleted: false,
@@ -110,7 +137,7 @@ export async function runBatchProcessing(
         processingFailedAt: null,
         ...(options?.claimId ? { processingClaimId: options.claimId } : {}),
       }).lean()
-    : await BatchDetail.findOneAndUpdate(
+    : await withBatchEntryGuard((session) => BatchDetail.findOneAndUpdate(
         {
           _id: batchDetailId,
           isDeleted: false,
@@ -129,8 +156,21 @@ export async function runBatchProcessing(
             postingStartedAt: null,
           },
         },
-        { new: true }
-      ).lean();
+        { new: true, session }
+      ).lean());
+  } catch (err) {
+    if (err instanceof BatchMaintenanceError) {
+      logger.warn({ batchDetailId, state: err.state }, "[BatchProcess] batch maintenance in progress; not claimed (it stays queued)");
+      return { success: false, processed: 0, failed: 0, code: MAINTENANCE_CODE, message: err.message };
+    }
+    if (!isUncertainCommit(err)) throw err;
+    // the claim may or may not have committed: reconciled by its claim id, never assumed either way
+    batch = await BatchDetail.findOne({ _id: batchDetailId, processingClaimId: newClaimId, ...MAINTENANCE_FENCE }).read("primary").lean();
+    if (!batch) {
+      logger.warn({ batchDetailId }, "[BatchProcess] claim outcome uncertain and not found: not claimed");
+      return { success: false, processed: 0, failed: 0, code: OUTCOME_UNCERTAIN_CODE, message: "claim outcome uncertain; not claimed" };
+    }
+  }
   // an alreadyClaimed batch without a claim id (claimed by an older cron): take one now, conditionally
   if (batch && !batch.processingClaimId) {
     const took = await BatchDetail.findOneAndUpdate(
@@ -146,6 +186,8 @@ export async function runBatchProcessing(
     isDeleted: false,
     batchStatus: "processing_in_progress",
     processingClaimId: claimId,
+    // reads by `owned` see a stamped batch as not owned, as its fenced writes do (batch maintenance)
+    ...MAINTENANCE_FENCE,
   };
 
   if (!batch) {
@@ -353,6 +395,8 @@ export async function runBatchProcessing(
   try {
     for (let i = 0; i < batchPayments.length; i += 1) {
       if (shutdownRequested) throw new BatchShutdownError();
+      // batch maintenance (uncached): stop at this boundary, no transaction open; a read failure also stops
+      if (!(await readMaintenanceState()).open) throw new BatchShutdownError("batch maintenance: stopped at a payment boundary");
       const payment = batchPayments[i];
       const out = await postBatchPaymentV2({ batch, claimId, payment, index: i, paymentDate });
       if (out.state === "posted") results.push({ index: i, paymentId: String(payment._id), docNo: out.docNo, replayed: out.replayed });

@@ -1,9 +1,10 @@
 // Side-effect import must be first: ESM hoists imports, so dotenvFlow.config() below ran too late.
 import "dotenv-flow/config";
-import { connectDB, disconnectDB } from "../src/config/db.js";
-import { connectRabbit, closeRabbit } from "../src/config/rabbit.js";
+import { connectDB } from "../src/config/db.js";
+import { connectRabbit } from "../src/config/rabbit.js";
 import logger from "../src/config/logger.js";
 import app, { initializeMessagingMiddleware } from "../src/app.js";
+import { registerHttpServer, shutdown } from "../src/services/shutdown.coordinator.js";
 
 let server;
 
@@ -14,6 +15,7 @@ async function start() {
   server = app.listen(port, () => {
     logger.info({ port }, "API listening");
   });
+  registerHttpServer(server);
 
   // Try DB in background, but don't block server startup
   connectDB(
@@ -31,20 +33,6 @@ async function start() {
   await connectRabbit().catch((e) =>
     logger.warn({ err: e.message }, "RabbitMQ connect failed at boot")
   );
-}
-
-async function shutdown(signal) {
-  try {
-    logger.info({ signal }, "Shutting down");
-    if (server) {
-      await new Promise((res) => server.close(res));
-    }
-    await Promise.allSettled([closeRabbit(), disconnectDB()]);
-    process.exit(0);
-  } catch (e) {
-    logger.error(e, "Shutdown error");
-    process.exit(1);
-  }
 }
 
 process.on("SIGINT", () => shutdown("SIGINT"));

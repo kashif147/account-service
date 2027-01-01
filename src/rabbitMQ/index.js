@@ -489,6 +489,14 @@ export async function setupConsumers() {
           tenantId || null,
           {}
         );
+        if (["BATCH_MAINTENANCE", "BATCH_OUTCOME_UNCERTAIN", "BATCH_SHUTDOWN_DEFERRED"].includes(result.code)) {
+          // deferred, not failed: batch maintenance is in progress (or the claim's commit outcome was uncertain
+          // and no claim is found), nothing of this run was claimed and the batch stays as it is (a queued batch
+          // is claimed by the cron after the maintenance is released; a claim that did land after all is
+          // recovered by the lease); no completion event
+          logger.warn({ batchDetailId, alert: "BATCH_MAINTENANCE" }, "[BatchProcess] deferred: batch maintenance in progress");
+          return;
+        }
         if (result.code === "LEDGER_INTEGRITY_UNCONFIRMED") {
           // deferred, not failed: nothing was claimed or posted and the batch stays queued for the cron,
           // so no completion event (it would tell finance users the batch failed)

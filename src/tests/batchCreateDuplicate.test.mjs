@@ -16,6 +16,7 @@
 // batch, file processed once); same key + anything different (fields or file) -> 409
 // IDEMPOTENCY_KEY_REUSED; a new key -> a new batch, even with identical details.
 import test, { after } from "node:test";
+import { seedBatchDetail } from "./helpers/seedBatchDetail.mjs";
 import assert from "node:assert";
 import fs from "node:fs";
 import os from "node:os";
@@ -305,7 +306,7 @@ test("service restart between attempts: the retry is still a replay", { skip }, 
 
 test("batches created before the fix (no key) are unaffected by the index", { skip }, async () => {
   for (let i = 0; i < 2; i += 1) {
-    await BatchDetail.create({ tenantId: TA, type: "deduction", batchDate: new Date("2026-01-01"), paymentDate: new Date("2026-01-01"), referenceNumber: "BR-LEGACY-ROW", createdBy: "staff-1" });
+    await seedBatchDetail(BatchDetail, { tenantId: TA, type: "deduction", batchDate: new Date("2026-01-01"), paymentDate: new Date("2026-01-01"), referenceNumber: "BR-LEGACY-ROW", createdBy: "staff-1" });
   }
   assert.equal(await count(TA, { referenceNumber: "BR-LEGACY-ROW" }), 2);
 });
@@ -489,7 +490,7 @@ test("a completed import, and a batch created before the fix (no import status),
   assert.equal(p1.status, 202, JSON.stringify(p1.json));
   // a batch as created before the fix: the same imported row, no key and no import status
   const imported = (await BatchDetail.findOne({ _id: r1.id, tenantId: TA }).lean()).batchPayments[0];
-  const legacy = await BatchDetail.create({
+  const legacy = await seedBatchDetail(BatchDetail, {
     tenantId: TA, type: "deduction", batchDate: new Date("2026-03-01"), paymentDate: new Date("2026-03-01"),
     referenceNumber: "BR-LEGACY-PROC", createdBy: "staff-1", batchPayments: [imported],
   });

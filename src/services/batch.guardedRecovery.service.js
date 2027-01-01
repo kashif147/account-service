@@ -136,7 +136,7 @@ export async function scheduleRecoveryOrFreeze({ batchDetailId, claimId, progres
  * Claim the next protocol-2 batch whose guarded retry is due, with a new claim id (the recovery claim it
  * holds is replaced in one compare-and-set). Returns { _id, tenantId } or null.
  */
-export async function claimDueRecovery({ claimId, now = new Date() }) {
+export async function claimDueRecovery({ claimId, now = new Date(), session = null }) {
   return BatchDetail.findOneAndUpdate(
     {
       isDeleted: false,
@@ -147,7 +147,7 @@ export async function claimDueRecovery({ claimId, now = new Date() }) {
       recoveryNotBefore: { $lte: now },
     },
     { $set: { processingClaimId: claimId, processingProgressAt: now, recoveryState: RECOVERY_RESUMING } },
-    { sort: { recoveryNotBefore: 1 }, new: true }
+    { sort: { recoveryNotBefore: 1 }, new: true, ...(session ? { session } : {}) }
   )
     .select("_id tenantId recoveryAttempts")
     .lean();

@@ -96,6 +96,12 @@ const BatchDetailSchema = new mongoose.Schema(
       type: [{ _id: false, at: Date, attempt: Number, cause: String, outcome: String }],
       default: [],
     },
+    // batch maintenance (batchMaintenanceGuard.model.js): the stamp of the lock that holds this batch. While it is
+    // set no write of the current code applies to the batch (the fence below); set and cleared only by the
+    // maintenance procedure through the raw driver
+    maintenanceLockId: { type: String, default: null },
+    // token of the request that queued this batch: an uncertain commit of the queueing is resolved by it
+    queueRequestId: { type: String, default: null },
     validationFailedAt: { type: Date, default: null },
     validationFailureCode: { type: String, default: null },
     validationResets: {
@@ -270,6 +276,38 @@ export const BATCH_IDEMPOTENCY_INDEX = {
   },
 };
 BatchDetailSchema.index(BATCH_IDEMPOTENCY_INDEX.key, BATCH_IDEMPOTENCY_INDEX.options);
+
+// Maintenance fence (owner 2026-12-30): every write of this model carries "no maintenance stamp" in its own
+// filter, so the stamp and any write to the same batch are ordered by the database (document-level atomicity,
+// also inside a transaction: the claim fence that opens each payment's posting transaction is such a write). A
+// stamped batch therefore takes no write from this code, however it was read. Inserts have no filter: creation
+// is guarded by the maintenance guard transaction (batch.maintenance.service.js). The maintenance procedure
+// itself writes through the raw driver (BatchDetail.collection), which this does not touch.
+export const MAINTENANCE_FENCE = Object.freeze({ maintenanceLockId: null });
+const FENCED_QUERY_WRITES = ["updateOne", "updateMany", "findOneAndUpdate", "findOneAndReplace", "findOneAndDelete", "replaceOne", "deleteOne", "deleteMany"];
+BatchDetailSchema.pre(FENCED_QUERY_WRITES, { query: true, document: false }, function fence() {
+  this.where(MAINTENANCE_FENCE);
+});
+BatchDetailSchema.pre("save", function fenceSave() {
+  if (this.isNew) {
+    // a new batch is created only inside a guarded entry (withBatchEntryGuard), so creation commits only while
+    // no maintenance has begun
+    if (!this.$session()?.batchEntryGuarded) {
+      throw new Error("a batch is created only inside the batch maintenance guard (withBatchEntryGuard)");
+    }
+    return;
+  }
+  // an update of an existing batch: mongoose adds $where to the update's filter (no match: DocumentNotFoundError)
+  this.$where = { ...(this.$where || {}), ...MAINTENANCE_FENCE };
+});
+// document-level updateOne / deleteOne build the same fenced query (query middleware above); refuse paths that
+// would bypass the fence or the guard
+BatchDetailSchema.pre("bulkWrite", function refuseBulk() {
+  throw new Error("BatchDetail.bulkWrite is not allowed: it would bypass the maintenance fence");
+});
+BatchDetailSchema.pre("insertMany", function refuseInsertMany() {
+  throw new Error("BatchDetail.insertMany is not allowed: a batch is created only inside the maintenance guard");
+});
 
 const BatchDetail = mongoose.model("BatchDetail", BatchDetailSchema);
 export default BatchDetail;
