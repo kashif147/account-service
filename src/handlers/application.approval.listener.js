@@ -17,6 +17,12 @@ import Refund from "../models/refund.model.js";
 import { globalDBLimiter } from "../config/globalLimiter.js";
 import { isNoFeeMembershipCategory } from "../helpers/noFeeMembershipCategory.js";
 import { resolveLedgerEventTenant } from "../helpers/eventTenant.js";
+import {
+  acceptMemberInvoiceJob,
+  memberInvoiceJobDefaults,
+  runDueMemberInvoiceJobs,
+  runMemberInvoiceJobAttempt,
+} from "../services/memberInvoiceJob.service.js";
 
 /**
  * Maps membership category to income account code
@@ -646,264 +652,171 @@ export async function handleApplicationApproved(payload) {
  * Creates invoice and claims application credit after member is created
  * Requires membership number (memberId) on the event: invoices are never posted against applicationId alone.
  */
-export async function handleMemberCreated(payload) {
-  // Outside the try: a tenant mismatch must propagate to the consumer (retry -> DLQ
-  // quarantine) rather than be swallowed by the catch below.
-  const tenantId = resolveLedgerEventTenant(payload, {
-    logger,
-    eventType: "members.subscription.current.updated.v1",
+/** A membership invoice's inputs from the event (only what pricing and posting read), fixed at intake. */
+function membershipInvoiceInput({ applicationId, subscriptionId, effective, subscriptionAttributes, now = new Date() }) {
+  const subDetails = effective?.subscriptionDetails || {};
+  const categoryName =
+    subDetails.membershipCategory ||
+    effective?.professionalDetails?.membershipCategory ||
+    "General All Grades";
+
+  // Use subscription startDate (from subscription service) if available,
+  // otherwise fall back to dateJoined from subscriptionDetails
+  let subscriptionStartDate =
+    subscriptionAttributes?.startDate || subDetails.dateJoined || new Date();
+
+  // Ensure it's a Date object first, then convert to ISO string
+  if (subscriptionStartDate instanceof Date) {
+    subscriptionStartDate = subscriptionStartDate.toISOString().split("T")[0];
+  } else if (typeof subscriptionStartDate === "string") {
+    subscriptionStartDate = subscriptionStartDate.split("T")[0];
+  } else {
+    subscriptionStartDate = now.toISOString().split("T")[0];
+  }
+
+  // GL invoice posting date = when the invoice is first taken on (UTC calendar date), fixed in the job: the docNo
+  // (INV-<year>-<key>) and the pricing reference date follow it, so a retry after a year end posts the same docNo.
+  // Membership fee and pro-rata always use dateJoined via joinDate on the invoice API.
+  const postingDate = now.toISOString().split("T")[0];
+  const year = parseInt(postingDate.slice(0, 4), 10);
+  const invoiceKey = String(applicationId ? applicationId : `SUB-${subscriptionId}`);
+  const asText = (v) => (v == null ? null : v instanceof Date ? v.toISOString() : String(v));
+  return {
+    invoiceKey,
+    categoryName,
+    dateJoined: subscriptionStartDate,
+    subscriptionDetails: {
+      dateJoined: asText(subDetails.dateJoined),
+      submissionDate: asText(subDetails.submissionDate),
+      applicationDate: asText(subDetails.applicationDate),
+    },
+    postingDate,
+    docNo: `INV-${year}-${invoiceKey}`,
+  };
+}
+
+const isDuplicateInvoiceError = (err) =>
+  err?.message?.includes("duplicate") || err?.message?.includes("E11000") || err?.code === 11000;
+
+/**
+ * One attempt's work (deps.work of a member invoice job): price the membership and post its invoice, unless no fee
+ * is due or the invoice already exists (any posting year). Throws when the invoice was not posted (the job retries
+ * it, or freezes it on a definitive refusal); never posts a second invoice: the existing-invoice check, the job's
+ * fixed docNo and the unique {tenantId, docNo} index.
+ */
+export async function postMembershipInvoiceForJob(job) {
+  const { tenantId, applicationId, memberId, profileId, docNo } = job;
+  // Get income code and annual fee (from pricing if available)
+  // Wrap in global limiter to prevent connection pool exhaustion
+  const { incomeCode, annualFee } = await globalDBLimiter(async () => {
+    return await getMembershipPricing({
+      categoryName: job.categoryName,
+      subscriptionDetails: job.subscriptionDetails || {},
+      startDate: job.dateJoined,
+      tenantId,
+      profileId,
+      applicationId,
+      referenceIsoDate: job.postingDate,
+    });
   });
-  try {
-    const {
+
+  if (annualFee === 0) {
+    logger.info(
+      { applicationId, memberId, categoryName: job.categoryName, annualFee, incomeCode, docNo },
+      "Skipping invoice creation for no-fee membership category"
+    );
+    return { result: "no_fee", docNo: null, annualFee: 0 };
+  }
+
+  // Idempotency check: one membership invoice per tenant + application (or subscription),
+  // whatever year it was posted in (an invoice posted before the job existed carries another
+  // year's docNo). Anchored match on the indexed { tenantId, docNo } (excludes the "-PRORATA"
+  // adjustment). Concurrent duplicates are stopped by the job's claim and the unique
+  // { tenantId, docNo } index (E11000, handled below).
+  const existingInvoice = await globalDBLimiter(async () => {
+    return await GLTransaction.findOne({
+      tenantId,
+      docNo: { $regex: `^INV-\\d{4}-${escapeRegex(job.invoiceKey)}$` },
+    }).lean();
+  });
+  if (existingInvoice) {
+    logger.info(
+      { applicationId, memberId, docNo, existingInvoiceId: existingInvoice._id },
+      "Invoice already exists - skipping creation (idempotency check)"
+    );
+    return { result: "already_invoiced", docNo: existingInvoice.docNo, annualFee };
+  }
+
+  logger.info(
+    {
       applicationId,
       memberId,
-      subscriptionId,
-      profileId,
-      effective,
-      subscriptionAttributes,
-    } = payload.data || payload;
+      categoryName: job.categoryName,
+      annualFee,
+      incomeCode,
+      docNo,
+      dateJoined: job.dateJoined,
+      invoicePostingDate: job.postingDate,
+    },
+    "Creating invoice for newly created member"
+  );
 
-    // Envelope tenant is canonical (subscription-service sets it only on the envelope);
-    // data.tenantId is a fallback. Never post billing without a tenant.
-    if (!tenantId) {
-      logger.error(
-        { applicationId, memberId, subscriptionId, profileId, eventId: payload?.eventId },
-        "Subscription current updated without tenantId (envelope or data) - billing skipped",
-      );
-      return;
-    }
-
-    if (!subscriptionId) {
-      logger.warn(
-        { applicationId, memberId, profileId },
-        "Missing subscriptionId on subscription current updated — cannot key invoice idempotently"
-      );
-      return;
-    }
-
-    if (
-      memberId == null ||
-      (typeof memberId === "string" && memberId.trim() === "")
-    ) {
-      logger.warn(
-        { applicationId, subscriptionId, profileId },
-        "Billing deferred: memberId (membership number) required — invoice and claim run only after membership number is on the event"
-      );
-      return;
-    }
-
-    logger.info(
-      { applicationId, memberId, profileId, subscriptionId },
-      "Subscription current updated — creating invoice on memberId (claim when applicationId also present)"
-    );
-
-    // Extract subscription details for invoice creation
-    const subDetails = effective?.subscriptionDetails || {};
-    const categoryName =
-      subDetails.membershipCategory ||
-      effective?.professionalDetails?.membershipCategory ||
-      "General All Grades";
-
-    // Use subscription startDate (from subscription service) if available,
-    // otherwise fall back to dateJoined from subscriptionDetails
-    let subscriptionStartDate =
-      subscriptionAttributes?.startDate || subDetails.dateJoined || new Date();
-
-    // Ensure it's a Date object first, then convert to ISO string
-    if (subscriptionStartDate instanceof Date) {
-      subscriptionStartDate = subscriptionStartDate.toISOString().split("T")[0];
-    } else if (typeof subscriptionStartDate === "string") {
-      subscriptionStartDate = subscriptionStartDate.split("T")[0];
-    } else {
-      subscriptionStartDate = new Date().toISOString().split("T")[0];
-    }
-
-    const dateJoined = subscriptionStartDate;
-
-    const processingDateOnly = toIsoDateOnly(
-      subscriptionAttributes?.processingDate
-    );
-
-    // GL invoice posting date = when this handler generates the journal (UTC calendar date).
-    // Membership fee and pro-rata always use dateJoined via joinDate on the invoice API.
-    const invoicePostingDate = new Date().toISOString().split("T")[0];
-    const retrospectiveReferenceIso = invoicePostingDate;
-
-    // Get income code and annual fee (from pricing if available)
-    // Wrap in global limiter to prevent connection pool exhaustion
-    const { incomeCode, annualFee } = await globalDBLimiter(async () => {
-      return await getMembershipPricing({
-        categoryName,
-        subscriptionDetails: subDetails,
-        startDate: dateJoined,
-        tenantId,
-        profileId,
-        applicationId,
-        referenceIsoDate: retrospectiveReferenceIso,
-      });
-    });
-
-    // Invoice doc number: year from posting (generation) date
-    const invYear = parseInt(invoicePostingDate.slice(0, 4), 10);
-    const year = Number.isFinite(invYear) ? invYear : new Date().getFullYear();
-    const docNo = applicationId
-      ? `INV-${year}-${applicationId}`
-      : `INV-${year}-SUB-${subscriptionId}`;
-
-    if (annualFee === 0) {
+  // annualFee is already in cents (minor units) - use directly
+  const invoiceReq = {
+    tenantId,
+    ctx: { tenantId },
+    body: {
+      date: job.postingDate,
+      docNo,
+      memberId,
+      annualFee, // Integer in cents
+      incomeCode,
+      categoryName: job.categoryName,
+      periodBucket: "current",
+      joinDate: job.dateJoined,
+    },
+  };
+  let posted = false;
+  let failure = null;
+  const invoiceRes = {
+    created: (data) => {
+      posted = true;
       logger.info(
-        {
-          applicationId,
-          memberId,
-          categoryName,
-          annualFee,
-          incomeCode,
-          docNo,
-        },
-        "Skipping invoice creation for no-fee membership category"
+        { docNo, memberId, invoiceCount: Array.isArray(data) ? data.length : 1 },
+        "Invoice created successfully for new member"
       );
-    } else {
-      // Idempotency check: one membership invoice per tenant + application (or subscription),
-      // whatever year it was posted in. docNo embeds the POSTING year, so an exact-docNo check
-      // would let a redelivery processed in a later calendar year post INV-<year+1>-<id> as a
-      // second invoice. Anchored match on the indexed { tenantId, docNo } (excludes the
-      // "-PRORATA" adjustment). Same-year concurrent duplicates are still stopped by the unique
-      // { tenantId, docNo } index (E11000, handled below).
-      // Wrap in global limiter to prevent connection pool exhaustion
-      const invoiceKey = String(applicationId ? applicationId : `SUB-${subscriptionId}`);
-      const existingInvoice = await globalDBLimiter(async () => {
-        return await GLTransaction.findOne({
-          tenantId,
-          docNo: { $regex: `^INV-\\d{4}-${escapeRegex(invoiceKey)}$` },
-        }).lean();
-      });
-
-      if (existingInvoice) {
-        logger.info(
-          {
-            applicationId,
-            memberId,
-            docNo,
-            existingInvoiceId: existingInvoice._id,
-          },
-          "Invoice already exists - skipping creation (idempotency check)"
-        );
-      } else {
-        logger.info(
-          {
-            applicationId,
-            memberId,
-            categoryName,
-            annualFee,
-            incomeCode,
-            docNo,
-            dateJoined,
-            processingDate: processingDateOnly ?? null,
-            invoicePostingDate,
-          },
-          "Creating invoice for newly created member"
-        );
-
-        // Step 1: Create invoice
-        // annualFee is already in cents (minor units) - use directly
-        // All money is stored as integer cents throughout the system
-
-        const invoiceReq = {
-          tenantId,
-          ctx: { tenantId },
-          body: {
-            date: invoicePostingDate,
-            docNo,
-            memberId,
-            annualFee: annualFee, // Integer in cents
-            incomeCode,
-            categoryName,
-            periodBucket: "current",
-            joinDate: dateJoined,
-          },
-        };
-
-        const invoiceRes = {
-          created: (data) => {
-            logger.info(
-              {
-                docNo,
-                memberId,
-                invoiceCount: Array.isArray(data) ? data.length : 1,
-              },
-              "Invoice created successfully for new member"
-            );
-          },
-          status: () => invoiceRes,
-          json: () => {},
-        };
-
-        const invoiceNext = (err) => {
-          if (err) {
-            // Check if error is due to duplicate docNo (idempotency)
-            if (
-              err.message?.includes("duplicate") ||
-              err.message?.includes("E11000") ||
-              err.code === 11000
-            ) {
-              logger.info(
-                {
-                  applicationId,
-                  memberId,
-                  docNo,
-                  error: err.message,
-                },
-                "Invoice creation failed due to duplicate - likely already exists (idempotency)"
-              );
-              // Don't throw - treat as success (idempotent operation)
-              return;
-            }
-            logger.error(
-              { error: err.message, applicationId, memberId, docNo },
-              "Failed to create invoice for new member"
-            );
-            throw err;
-          }
-        };
-
-        try {
-          // Invoice creation is already limited via postBalancedJournal wrapper
-          // No need to wrap here - postBalancedJournal handles the limiting
-          await invoice(invoiceReq, invoiceRes, invoiceNext);
-        } catch (invoiceError) {
-          // Check if error is due to duplicate docNo (idempotency)
-          if (
-            invoiceError.message?.includes("duplicate") ||
-            invoiceError.message?.includes("E11000") ||
-            invoiceError.code === 11000
-          ) {
-            logger.info(
-              {
-                applicationId,
-                memberId,
-                docNo,
-                error: invoiceError.message,
-              },
-              "Invoice creation failed due to duplicate - likely already exists (idempotency)"
-            );
-            // Continue to claim credit even if duplicate error
-          } else {
-            logger.error(
-              {
-                error: invoiceError.message,
-                applicationId,
-                memberId,
-                docNo,
-              },
-              "Failed to create invoice - will not claim credit"
-            );
-            // Don't proceed to claim credit if invoice creation failed (non-duplicate error)
-            return;
-          }
-        }
-      }
+    },
+    status: () => invoiceRes,
+    json: () => {},
+  };
+  await invoice(invoiceReq, invoiceRes, (err) => {
+    if (err) failure = err;
+  });
+  if (failure) {
+    if (isDuplicateInvoiceError(failure)) {
+      logger.info(
+        { applicationId, memberId, docNo, error: failure.message },
+        "Invoice creation failed due to duplicate - likely already exists (idempotency)"
+      );
+      return { result: "already_invoiced", docNo, annualFee };
     }
+    logger.error(
+      { error: failure.message, status: failure.status ?? failure.statusCode, applicationId, memberId, docNo },
+      "Failed to create invoice for new member - its job retries it (or freezes it for finance review)"
+    );
+    throw failure;
+  }
+  if (!posted) throw new Error(`MEMBER_INVOICE_NOT_CONFIRMED: ${docNo}`);
+  return { result: "invoiced", docNo, annualFee };
+}
 
+/**
+ * Claims the application credit for the member (only once the membership invoice exists or none is due) and keeps
+ * the application's refunds with the member. Best effort, as before (a failure is logged, never retried here).
+ */
+async function claimCreditAndRelink({ tenantId, applicationId, memberId }) {
+  const invoicePostingDate = new Date().toISOString().split("T")[0];
+  try {
     // Step 2: Claim application credit — requires both IDs (transfers 2020 app credit → member 2020)
     if (!applicationId || !memberId) {
       logger.info(
@@ -1081,13 +994,148 @@ export async function handleMemberCreated(payload) {
     }
   } catch (error) {
     logger.error(
-      {
-        error: error.message,
-        memberId: payload?.data?.memberId,
-        applicationId: payload?.data?.applicationId,
+      { error: error.message, memberId, applicationId },
+      "Error claiming application credit for member"
+    );
+  }
+}
+
+export const defaultMemberInvoiceDeps = {
+  ...memberInvoiceJobDefaults,
+  logger,
+  work: (job) => postMembershipInvoiceForJob(job),
+  afterInvoice: (job) => claimCreditAndRelink({ tenantId: job.tenantId, applicationId: job.applicationId, memberId: job.memberId }),
+};
+
+/**
+ * members.subscription.current.updated.v1: the membership invoice (D5, owner 2027-01-01: durable recovery and
+ * idempotent invoice posting). The invoice is a durable job (services/memberInvoiceJob.service.js), stored before
+ * anything is priced or posted; this message is acknowledged only once it is stored (until then it stays
+ * unacknowledged, so the broker redelivers it after a crash). Then one attempt runs now; a failed attempt is retried
+ * by the recovery sweep on the stored schedule, or frozen for finance review. The application credit is claimed
+ * once the invoice exists (or none is due), as before.
+ * A message for an invoice whose job already exists adds no invoice: completed -> only the credit claim (a payment
+ * may have arrived since); pending -> the attempt runs only if it is due; frozen for review -> nothing (reported
+ * again: finance decides; a frozen job is never resumed automatically).
+ */
+export async function handleMemberCreated(payload, deps = defaultMemberInvoiceDeps) {
+  // Outside the try: a tenant mismatch must propagate to the consumer (retry -> DLQ
+  // quarantine) rather than be swallowed.
+  const tenantId = resolveLedgerEventTenant(payload, {
+    logger,
+    eventType: "members.subscription.current.updated.v1",
+  });
+  const {
+    applicationId,
+    memberId,
+    subscriptionId,
+    profileId,
+    effective,
+    subscriptionAttributes,
+  } = payload.data || payload;
+
+  // Envelope tenant is canonical (subscription-service sets it only on the envelope);
+  // data.tenantId is a fallback. Never post billing without a tenant.
+  if (!tenantId) {
+    logger.error(
+      { applicationId, memberId, subscriptionId, profileId, eventId: payload?.eventId },
+      "Subscription current updated without tenantId (envelope or data) - billing skipped",
+    );
+    return;
+  }
+
+  if (!subscriptionId) {
+    logger.warn(
+      { applicationId, memberId, profileId },
+      "Missing subscriptionId on subscription current updated — cannot key invoice idempotently"
+    );
+    return;
+  }
+
+  if (
+    memberId == null ||
+    (typeof memberId === "string" && memberId.trim() === "")
+  ) {
+    logger.warn(
+      { applicationId, subscriptionId, profileId },
+      "Billing deferred: memberId (membership number) required — invoice and claim run only after membership number is on the event"
+    );
+    return;
+  }
+
+  logger.info(
+    { applicationId, memberId, profileId, subscriptionId },
+    "Subscription current updated — creating invoice on memberId (claim when applicationId also present)"
+  );
+
+  // Intake, outside any catch: if the job cannot be stored the message is not acknowledged.
+  const input = membershipInvoiceInput({ applicationId, subscriptionId, effective, subscriptionAttributes, now: deps.now() });
+  const job = await acceptMemberInvoiceJob(
+    {
+      tenantId,
+      invoiceKey: input.invoiceKey,
+      doc: {
+        applicationId: applicationId ?? null,
+        subscriptionId: String(subscriptionId),
+        memberId: String(memberId),
+        profileId: profileId ?? null,
+        messageEventId: payload?.eventId ?? null,
+        categoryName: input.categoryName,
+        dateJoined: input.dateJoined,
+        subscriptionDetails: input.subscriptionDetails,
+        postingDate: input.postingDate,
+        docNo: input.docNo,
       },
+    },
+    deps,
+  );
+
+  try {
+    if (job.status === "completed") {
+      // The invoice exists (or none is due): a later message only claims the application credit.
+      if (deps.afterInvoice) await deps.afterInvoice({ ...job, applicationId: applicationId ?? job.applicationId, memberId: String(memberId) });
+    } else if (job.status === "review") {
+      (deps.logger || logger).error(
+        { alert: "MEMBER_INVOICE_REVIEW_PENDING", tenantId, jobId: String(job._id), invoiceKey: job.invoiceKey, docNo: job.docNo, frozenCode: job.frozenCode },
+        "Membership invoice frozen for finance review - this message adds no work"
+      );
+    } else {
+      await runMemberInvoiceJobAttempt({ jobId: job._id, tenantId }, deps);
+    }
+  } catch (error) {
+    logger.error(
+      { error: error.message, memberId, applicationId },
       "Error handling member created event"
     );
-    // Don't throw - allow event processing to continue
   }
+}
+
+/** The membership invoice recovery sweep (due retries, claims whose worker died). */
+export function runDueMemberInvoiceJobsNow(opts = {}, deps = defaultMemberInvoiceDeps) {
+  return runDueMemberInvoiceJobs(opts, deps);
+}
+
+let invoiceSweepTimer = null;
+let invoiceSweepStopped = true;
+export function startMemberInvoiceRecoveryCron({ intervalMs = Number(process.env.MEMBER_INVOICE_RECOVERY_INTERVAL_MS || 60e3) } = {}) {
+  if (!invoiceSweepStopped) return;
+  invoiceSweepStopped = false;
+  const tick = async () => {
+    if (invoiceSweepStopped) return;
+    try {
+      const r = await runDueMemberInvoiceJobs({}, defaultMemberInvoiceDeps);
+      if (r.ran) logger.info({ ran: r.ran }, "member invoice recovery sweep");
+    } catch (err) {
+      logger.error({ err: err?.message }, "member invoice recovery sweep failed");
+    }
+    if (!invoiceSweepStopped) invoiceSweepTimer = setTimeout(tick, intervalMs);
+    invoiceSweepTimer?.unref?.(); // never keeps the process alive on its own
+  };
+  invoiceSweepTimer = setTimeout(tick, intervalMs);
+  invoiceSweepTimer.unref?.();
+}
+export function stopMemberInvoiceRecoveryCron() {
+  invoiceSweepStopped = true;
+  if (invoiceSweepTimer) clearTimeout(invoiceSweepTimer);
+  invoiceSweepTimer = null;
 }

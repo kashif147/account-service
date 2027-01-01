@@ -170,9 +170,12 @@ test("a join on the first day of the year has no adjustment: the invoice alone",
 test("historical: an invoice already missing its adjustment is left as it is by the subscription consumer (detection, not correction)", async () => {
   const fs = await import("node:fs");
   const src = fs.readFileSync(new URL("../handlers/application.approval.listener.js", import.meta.url), "utf8");
-  // the consumer stops at an existing invoice; it never posts a missing adjustment by itself
-  const found = src.indexOf("if (existingInvoice) {");
-  const elseAt = src.indexOf("} else {", found);
-  assert.ok(found > 0 && elseAt > found);
-  assert.doesNotMatch(src.slice(found, elseAt), /invoice\(|postBalancedJournal|PRORATA/);
+  // the consumer stops at an existing invoice; it never posts a missing adjustment by itself. Since D5 (2027-01-01)
+  // this is the invoice job's work (postMembershipInvoiceForJob): the existing-invoice branch returns at once.
+  const fn = src.indexOf("export async function postMembershipInvoiceForJob(");
+  const found = src.indexOf("if (existingInvoice) {", fn);
+  const returnAt = src.indexOf("return { result: \"already_invoiced\"", found);
+  const branchEnd = src.indexOf("\n  }\n", returnAt);
+  assert.ok(fn > 0 && found > fn && returnAt > found && branchEnd > returnAt);
+  assert.doesNotMatch(src.slice(found, branchEnd), /invoice\(|postBalancedJournal|PRORATA/);
 });

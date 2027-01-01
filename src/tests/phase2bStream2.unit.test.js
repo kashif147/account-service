@@ -51,7 +51,35 @@ const { default: User } = await import("../models/user.model.js");
 const batchCtl = await import("../controllers/batch.detail.controller.js");
 const { processEventCancellationRefunds } = await import("../services/eventCancellationRefund.service.js");
 const { resolveEventTenant } = await import("../helpers/eventTenant.js");
-const { handleMemberCreated } = await import("../handlers/application.approval.listener.js");
+const { handleMemberCreated, defaultMemberInvoiceDeps } = await import("../handlers/application.approval.listener.js");
+// D5 (2027-01-01): the membership invoice is a durable job; these unit tests run without a database, so they keep
+// the job in memory (same contract as the Mongo store; the store itself is covered by memberInvoiceRecovery.test.mjs).
+function memInvoiceDeps() {
+  const rows = new Map();
+  let n = 0;
+  const jobs = {
+    ensureReady: async () => true,
+    accept: async ({ tenantId, invoiceKey, doc, now }) => {
+      const k = `${tenantId}|${invoiceKey}`;
+      if (!rows.has(k)) rows.set(k, { _id: `minv-${++n}`, ...doc, tenantId, invoiceKey, status: "pending", attempts: 0, nextAttemptAt: now, history: [] });
+      return { ...rows.get(k) };
+    },
+    claim: async ({ jobId, tenantId, now, claimId }) => {
+      const j = [...rows.values()].find((r) => r._id === jobId && r.tenantId === tenantId);
+      if (!j || j.status !== "pending" || j.nextAttemptAt > now) return null;
+      Object.assign(j, { status: "processing", claimId, claimedAt: now, attempts: j.attempts + 1 });
+      return { ...j };
+    },
+    finish: async ({ job, set }) => {
+      const j = [...rows.values()].find((r) => r._id === job._id && r.claimId === job.claimId && r.status === "processing");
+      if (!j) return false;
+      Object.assign(j, set, { claimId: null });
+      return true;
+    },
+    due: async () => [],
+  };
+  return { ...defaultMemberInvoiceDeps, jobs, rows };
+}
 
 const A = "tenant-A";
 const B = "tenant-B";
@@ -637,7 +665,7 @@ test("H29-B current.updated with tenant only on the envelope prices in that tena
       eventId: "evt-1",
       tenantId: A,
       data: { subscriptionId: "sub-1", memberId: "M-A", subscriptionAttributes: { startDate: "2026-01-01" } },
-    });
+    }, memInvoiceDeps());
     assert.equal(productFilters.length, 1);
     assert.equal(productFilters[0].tenantId, A);
   } finally {
@@ -656,7 +684,7 @@ test("H29-B2 current.updated with envelope A but data B is quarantined, nothing 
           eventId: "evt-1",
           tenantId: A,
           data: { subscriptionId: "sub-1", memberId: "M-A", tenantId: B, subscriptionAttributes: { startDate: "2026-01-01" } },
-        }),
+        }, memInvoiceDeps()),
       (e) => e.code === "EVENT_TENANT_MISMATCH",
     );
     assert.equal(touched, 0);
@@ -670,7 +698,7 @@ test("H29-C current.updated with no tenant anywhere does not bill tenantless", a
   const r1 = patch(Product, { findOne: () => (touched++, q(null)) });
   const r3 = patch(GLTransaction, { findOne: () => (touched++, q(null)) });
   try {
-    await handleMemberCreated({ data: { subscriptionId: "sub-1", memberId: "M-A" } });
+    await handleMemberCreated({ data: { subscriptionId: "sub-1", memberId: "M-A" } }, memInvoiceDeps());
     assert.equal(touched, 0);
   } finally {
     r1(); r3();
