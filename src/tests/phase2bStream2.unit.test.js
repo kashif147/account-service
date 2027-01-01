@@ -45,6 +45,8 @@ const { default: CoA } = await import("../models/coa.model.js");
 const { default: MaterializedBalance } = await import("../models/materializedBalance.model.js");
 const { default: GLTransaction } = await import("../models/glTransaction.model.js");
 const { default: BatchDetail } = await import("../models/batch.detail.model.js");
+const { default: BatchMaintenanceGuard } = await import("../models/batchMaintenanceGuard.model.js");
+const { default: mongoose } = await import("mongoose");
 const { default: User } = await import("../models/user.model.js");
 const batchCtl = await import("../controllers/batch.detail.controller.js");
 const { processEventCancellationRefunds } = await import("../services/eventCancellationRefund.service.js");
@@ -80,6 +82,22 @@ function patch(model, impls) {
       else model[k] = orig[k];
     }
   };
+}
+
+// No database in this file: queueing is a guarded entry (batch maintenance) run in a transaction, so the session
+// and the guard's write are stubbed; `entries` counts the guard being taken.
+function stubEntryGuard() {
+  const entries = [];
+  const restoreSession = patch(mongoose, {
+    startSession: async () => ({
+      withTransaction: async (fn) => fn(),
+      endSession: async () => {},
+    }),
+  });
+  const restoreGuard = patch(BatchMaintenanceGuard.collection, {
+    updateOne: async (f) => (entries.push(f), { matchedCount: 1, upsertedCount: 0 }),
+  });
+  return { entries, restore: () => (restoreGuard(), restoreSession()) };
 }
 
 function mkRes() {
@@ -500,16 +518,21 @@ test("H12-B Tenant B cannot queue Tenant A's batch for processing; no update iss
     // a driver-shaped result: the queue update now checks matchedCount (incomplete-import guard)
     updateOne: (f, u) => (updates.push(f), Promise.resolve({ matchedCount: 1, modifiedCount: 1 })),
   });
+  const guard = stubEntryGuard();
   try {
     const res = mkRes();
     await batchCtl.processBatchDetail(batchReq(B), res);
     assert.equal(res.statusCode, 404);
     assert.equal(updates.length, 0);
+    assert.equal(guard.entries.length, 0, "the maintenance guard is not taken for a refused request");
     const resA = mkRes();
     await batchCtl.processBatchDetail(batchReq(A), resA);
     assert.equal(resA.statusCode, 202);
     assert.equal(updates[0].tenantId, A);
+    assert.equal(guard.entries.length, 1, "queueing is a guarded entry");
+    assert.equal(guard.entries[0].state, "open");
   } finally {
+    guard.restore();
     restore();
   }
 });

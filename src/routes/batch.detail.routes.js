@@ -4,6 +4,9 @@ import { defaultPolicyMiddleware } from "../middlewares/policy.middleware.js";
 import { requireCrmUser } from "../middlewares/callerScope.middleware.js";
 import { requireFinanceWrite } from "../middlewares/financePermission.middleware.js";
 import { uploadSingleOptional } from "../middlewares/upload.mw.js";
+// batch maintenance: every batch write route answers 503 BATCH_MAINTENANCE while maintenance is not open and
+// is counted as in-flight batch work for the drain acknowledgement
+import { batchWriteRoute } from "../services/batch.maintenance.service.js";
 import {
   createBatchDetail,
   deleteBatchDetail,
@@ -30,7 +33,7 @@ router.post(
   requireCrm,
   defaultPolicyMiddleware.requirePermission("accounts.journals", "create"),
   uploadSingleOptional,
-  createBatchDetail
+  batchWriteRoute(createBatchDetail)
 );
 
 router.get(
@@ -51,28 +54,28 @@ router.post(
   "/add-profile/:batchDetailId",
   requireCrm,
   defaultPolicyMiddleware.requirePermission("accounts.journals", "create"),
-  addPaymentToBatch
+  batchWriteRoute(addPaymentToBatch)
 );
 
 router.post(
   "/exclude-payments/:batchDetailId",
   requireCrm,
   defaultPolicyMiddleware.requirePermission("accounts.journals", "create"),
-  excludeBatchPaymentsToExceptions
+  batchWriteRoute(excludeBatchPaymentsToExceptions)
 );
 
 router.post(
   "/resolve-exception/:batchDetailId",
   requireCrm,
   defaultPolicyMiddleware.requirePermission("accounts.journals", "create"),
-  resolveBatchException
+  batchWriteRoute(resolveBatchException)
 );
 
 router.post(
   "/process/:batchDetailId",
   requireCrm,
   defaultPolicyMiddleware.requirePermission("accounts.journals", "create"),
-  processBatchDetail
+  batchWriteRoute(processBatchDetail)
 );
 
 // finance resets a batch that failed validation before posting (nothing posted is re-established first)
@@ -81,14 +84,14 @@ router.post(
   requireCrm,
   defaultPolicyMiddleware.requirePermission("accounts.journals", "create"),
   requireFinanceWrite,
-  resetBatchValidation
+  batchWriteRoute(resetBatchValidation)
 );
 
 router.delete(
   "/:batchDetailId",
   requireCrm,
   defaultPolicyMiddleware.requirePermission("accounts.journals", "create"),
-  deleteBatchDetail
+  batchWriteRoute(deleteBatchDetail)
 );
 
 router.get(

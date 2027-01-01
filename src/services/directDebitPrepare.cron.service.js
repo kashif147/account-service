@@ -97,6 +97,9 @@ async function tick() {
   }
 }
 
+/** Shutdown coordinator: whether a prepare tick of this process is running. */
+export const isDirectDebitPrepareRunning = () => isRunning;
+
 export function startDirectDebitPrepareCron() {
   if (timer) return;
   const intervalMs = Math.max(

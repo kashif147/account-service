@@ -3,6 +3,7 @@
 // with autoIndex off (as in production), so nothing builds an index behind the gate's back.
 // Fictional data. Run: npm run test:node -- src/tests/ledgerIntegrityGate.test.mjs
 import test, { after, beforeEach } from "node:test";
+import { seedBatchDetail } from "./helpers/seedBatchDetail.mjs";
 import assert from "node:assert";
 
 process.env.LEDGER_GATE_RECHECK_MS = "0"; // re-check on every call, so a repaired index is picked up at once
@@ -99,7 +100,7 @@ test("a repaired index is picked up without a restart", async () => {
 
 test("unconfirmed: the batch cron claims nothing and the consumer path leaves the batch queued", async () => {
   await dropIndex(models.GL, GL_KEY);
-  const b = await BatchDetail.create({
+  const b = await seedBatchDetail(BatchDetail, {
     tenantId: TENANT,
     description: "fictional gate batch",
     type: BATCH_TYPE,

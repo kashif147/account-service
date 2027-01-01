@@ -74,6 +74,7 @@ import routes from "./routes/index.js";
 import { ensureAuthenticated } from "./middlewares/auth.js";
 import { defaultPolicyMiddleware } from "./middlewares/policy.middleware.js";
 import { createBatchDetail } from "./controllers/batch.detail.controller.js";
+import { batchWriteRoute } from "./services/batch.maintenance.service.js";
 import logger from "./config/logger.js";
 import { getIdempotencyCacheSize } from "./middlewares/idempotency.js";
 import Payment from "./models/payment.model.js";
@@ -82,21 +83,17 @@ import webhookRoutes from "./routes/webhook.routes.js";
 import {
   initEventSystem,
   setupConsumers,
-  shutdownEventSystem,
 } from "./rabbitMQ/index.js";
 import {
   startBatchProcessingCron,
-  drainBatchProcessing,
 } from "./services/batch.processing.cron.service.js";
 import {
   startDirectDebitPrepareCron,
-  stopDirectDebitPrepareCron,
 } from "./services/directDebitPrepare.cron.service.js";
-import { startOutboxRelay, stopOutboxRelay } from "./services/outbox.service.js";
+import { startOutboxRelay } from "./services/outbox.service.js";
 import { registerPaymentLinkWebhookHooks } from "./services/paymentLink.service.js";
 import {
   startAuthorisationExpiryCron,
-  stopAuthorisationExpiryCron,
 } from "./services/authorisationExpiry.cron.service.js";
 
 const app = express();
@@ -146,30 +143,7 @@ if (process.env.NODE_ENV !== "test") {
   startAuthorisationExpiryCron();
 }
 
-// Graceful shutdown
-process.on("SIGTERM", async () => {
-  logger.info("SIGTERM received, shutting down gracefully...");
-  // the running batch stops at a payment boundary and gets a guarded retry after the restart (c2)
-  await drainBatchProcessing();
-  stopOutboxRelay();
-  stopAuthorisationExpiryCron();
-  if (eventSystemInitialized) {
-    await shutdownEventSystem();
-  }
-  process.exit(0);
-});
-
-process.on("SIGINT", async () => {
-  logger.info("SIGINT received, shutting down gracefully...");
-  // the running batch stops at a payment boundary and gets a guarded retry after the restart (c2)
-  await drainBatchProcessing();
-  stopOutboxRelay();
-  stopAuthorisationExpiryCron();
-  if (eventSystemInitialized) {
-    await shutdownEventSystem();
-  }
-  process.exit(0);
-});
+// Graceful shutdown: one coordinator (services/shutdown.coordinator.js), registered by bin/account-service.js
 
 // logging first - skip health endpoints
 app.use(
@@ -347,7 +321,7 @@ app.use(
       next();
     });
   },
-  createBatchDetail
+  batchWriteRoute(createBatchDetail)
 );
 
 // api routes
@@ -358,27 +332,5 @@ app.use(notFound);
 app.use(logErrorMiddleware(bizLogger));
 app.use(errorHandler);
 
-// Graceful shutdown
-process.on("SIGTERM", async () => {
-  logger.info("SIGTERM received, shutting down gracefully");
-  // the running batch stops at a payment boundary and gets a guarded retry after the restart (c2)
-  await drainBatchProcessing();
-  stopOutboxRelay();
-  stopAuthorisationExpiryCron();
-  stopDirectDebitPrepareCron();
-  await shutdownEventSystem();
-  process.exit(0);
-});
-
-process.on("SIGINT", async () => {
-  logger.info("SIGINT received, shutting down gracefully");
-  // the running batch stops at a payment boundary and gets a guarded retry after the restart (c2)
-  await drainBatchProcessing();
-  stopOutboxRelay();
-  stopAuthorisationExpiryCron();
-  stopDirectDebitPrepareCron();
-  await shutdownEventSystem();
-  process.exit(0);
-});
 
 export default app;

@@ -1,6 +1,7 @@
-import BatchDetail from "../models/batch.detail.model.js";
+import BatchDetail, { MAINTENANCE_FENCE } from "../models/batch.detail.model.js";
 import { randomUUID } from "node:crypto";
 import { runBatchProcessing, requestBatchShutdown } from "./batch.process.job.service.js";
+import { acknowledgeMaintenance, BatchMaintenanceError, isUncertainCommit, readMaintenanceState, withBatchEntryGuard } from "./batch.maintenance.service.js";
 import { claimDueRecovery, RECOVERY_PENDING } from "./batch.guardedRecovery.service.js";
 import { recoverInterruptedBatches } from "./batch.recovery.service.js";
 import logger from "../config/logger.js";
@@ -23,6 +24,13 @@ export async function tick() {
   let myClaim = null;
   let next = null;
   try {
+    // batch maintenance (uncached): nothing is classified or claimed; acknowledge whether a run of this
+    // process is still going (it stops at its next payment boundary). Unknown state: also nothing.
+    const maintenance = await readMaintenanceState();
+    if (!maintenance.open) {
+      if (maintenance.lockId) await acknowledgeMaintenance({ lockId: maintenance.lockId }).catch(() => false);
+      return;
+    }
     // Interrupted-processing containment (P0, 2026-12-29): first classify batches whose processing
     // stopped making progress (restart, or a hung worker), so they never block the queue.
     try {
@@ -55,33 +63,51 @@ export async function tick() {
     }
     myClaim = randomUUID();
     // a due guarded retry first (increment c2): its recovery claim is replaced by this run's claim
-    next = await claimDueRecovery({ claimId: myClaim });
-    if (next) {
-      logger.warn({ alert: "BATCH_RECOVERY_RESUMED", batchDetailId: String(next._id), attempt: next.recoveryAttempts }, "[BatchCron] resuming an interrupted protocol-2 batch");
-    } else next = await BatchDetail.findOneAndUpdate(
-      {
-        isDeleted: false,
-        batchStatus: "queued",
-        // never a batch whose earlier processing failed after posting began (P0 containment)
-        processingFailedAt: null,
-      },
-      {
-        $set: {
-          batchStatus: "processing_in_progress",
-          processingStartedAt: new Date(),
-          processingCompletedAt: null,
-          processingClaimId: myClaim,
-          processingProgressAt: new Date(),
-          postingStartedAt: null,
-        },
-      },
-      {
-        sort: { createdAt: 1 },
-        new: true,
-      }
-    )
-      .select("_id tenantId")
-      .lean();
+    // both claims are guarded entries: they commit only while the maintenance guard is open. An idle tick
+    // (nothing due, nothing queued) does not enter the guard, so it writes nothing.
+    const candidate =
+      (await BatchDetail.exists({ isDeleted: false, batchStatus: "processing_in_progress", postingProtocol: 2, processingFailedAt: null, recoveryState: RECOVERY_PENDING, recoveryNotBefore: { $lte: new Date() } })) ||
+      (await BatchDetail.exists({ isDeleted: false, batchStatus: "queued", processingFailedAt: null }));
+    if (!candidate) return;
+    try {
+      next = await withBatchEntryGuard(async (session) => {
+        const due = await claimDueRecovery({ claimId: myClaim, session });
+        if (due) return { ...due, resumed: true };
+        return BatchDetail.findOneAndUpdate(
+          {
+            isDeleted: false,
+            batchStatus: "queued",
+            // never a batch whose earlier processing failed after posting began (P0 containment)
+            processingFailedAt: null,
+          },
+          {
+            $set: {
+              batchStatus: "processing_in_progress",
+              processingStartedAt: new Date(),
+              processingCompletedAt: null,
+              processingClaimId: myClaim,
+              processingProgressAt: new Date(),
+              postingStartedAt: null,
+            },
+          },
+          { sort: { createdAt: 1 }, new: true, session }
+        )
+          .select("_id tenantId")
+          .lean();
+      });
+    } catch (err) {
+      if (err instanceof BatchMaintenanceError) return;
+      if (!isUncertainCommit(err)) throw err;
+      // the claim may or may not have committed: reconciled by its claim id, never assumed either way
+      next = await BatchDetail.findOne({ processingClaimId: myClaim, batchStatus: "processing_in_progress", ...MAINTENANCE_FENCE })
+        .select("_id tenantId recoveryAttempts recoveryState")
+        .read("primary")
+        .lean();
+      logger.warn({ found: Boolean(next) }, "[BatchCron] claim outcome uncertain; reconciled by claim id");
+    }
+    if (next?.resumed) {
+      logger.warn({ alert: "BATCH_RECOVERY_RESUMED", batchDetailId: String(next._id), attempt: next.recoveryAttempts, kind: next.recoveryKind ?? null }, "[BatchCron] resuming an interrupted protocol-2 batch");
+    }
     if (!next) return;
     runningClaim = myClaim;
   } catch (error) {

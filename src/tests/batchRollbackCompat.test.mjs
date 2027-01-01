@@ -11,6 +11,7 @@
 // `git ls-tree -r` of the rollback commit) and ROLLBACK_IMAGE_TEST_DB_URL a throwaway replica set on an
 // internal network; nothing else is reachable.
 import crypto from "node:crypto";
+import { seedBatchDetail } from "./helpers/seedBatchDetail.mjs";
 import test, { after, before } from "node:test";
 import assert from "node:assert";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -39,6 +40,7 @@ const { recoverInterruptedBatches } = await import("../services/batch.recovery.s
 const cron = await import("../services/batch.processing.cron.service.js");
 const v2 = await import("../services/batch.posting.v2.service.js");
 const { publisher } = await import("../rabbitMQ/index.js");
+const maint = await import("../services/batch.maintenance.service.js");
 publisher.publish = async () => ({ success: true, eventId: "test" });
 
 const { GL } = models;
@@ -110,7 +112,7 @@ function callCrm(handler, { params = {}, body = {} } = {}) {
 
 async function newBatch({ amounts = [1000, 2000, 3000], status = "pending" } = {}) {
   seq += 1;
-  return BatchDetail.create({
+  return seedBatchDetail(BatchDetail, {
     tenantId: TENANT,
     type: BATCH_TYPE,
     referenceNumber: `RB-REF-${seq}`,
@@ -132,6 +134,29 @@ const v2Gl = (b) => GL.countDocuments({ tenantId: TENANT, docNo: { $regex: `^bat
 const anyGl = (b) => GL.countDocuments({ tenantId: TENANT, memo: { $regex: `Ref: ${b.referenceNumber}( |$)` } });
 const postings = (b) => BatchPaymentPosting.countDocuments({ tenantId: TENANT, batchDetailId: String(b._id) });
 const makeDue = (b) => BatchDetail.updateOne({ _id: b._id, tenantId: TENANT }, { $set: { recoveryNotBefore: new Date(Date.now() - 1000) } });
+// Batch maintenance (2026-12-30): the freeze applies only while maintenance is locked; the current code then writes
+// no batch (fence), so a writer that does not know the lock (the rollback image, a script) is simulated with the
+// raw driver. The lease of the freeze child (1000 ms) applies to the lock's database check too.
+let lockSeq = 0;
+async function lockForFreeze() {
+  const lockId = `rb-freeze-lock-${++lockSeq}`;
+  assert.equal((await maint.beginDrain({ lockId, by: "test" })).ok, true);
+  const was = process.env.BATCH_PROCESS_LEASE_MS;
+  process.env.BATCH_PROCESS_LEASE_MS = "1000";
+  try {
+    await new Promise((r) => setTimeout(r, 1100));
+    const l = await maint.lockAfterDrain({ lockId, by: "test", serviceDownConfirmed: true });
+    assert.equal(l.ok, true, JSON.stringify(l));
+  } finally {
+    if (was === undefined) delete process.env.BATCH_PROCESS_LEASE_MS;
+    else process.env.BATCH_PROCESS_LEASE_MS = was;
+  }
+  return lockId;
+}
+const unlock = async (lockId) => assert.equal((await maint.releaseLock({ lockId, by: "test" })).ok, true);
+const rawSet = (b, set) => BatchDetail.collection.updateOne({ _id: b._id }, { $set: { ...set, updatedAt: new Date() } });
+// a batch created by a writer that does not know the lock (as the rollback image would create it)
+const rawNewBatch = () => BatchDetail.collection.insertOne({ tenantId: TENANT, type: BATCH_TYPE, referenceNumber: `RB-RAW-${++seq}`, batchStatus: "pending", isDeleted: false, batchPayments: [], createdAt: new Date(), updatedAt: new Date() });
 
 async function withGlFailing(fromCall, fn) {
   const real = GL.create.bind(GL);
@@ -164,7 +189,8 @@ async function resuming() {
 // frozen after the attempts ran out (BATCH_RECOVERY_EXHAUSTED)
 async function exhausted() {
   const b = await waiting();
-  await BatchDetail.updateOne({ _id: b._id, tenantId: TENANT }, { $set: { recoveryAttempts: 3 } });
+  // two retries began before; this claim begins the third (counted when it begins, owner 2026-12-31)
+  await BatchDetail.updateOne({ _id: b._id, tenantId: TENANT }, { $set: { recoveryAttempts: 2 } });
   await makeDue(b);
   const claimId = `c-${oid()}`;
   assert.ok(await rec.claimDueRecovery({ claimId }));
@@ -356,10 +382,23 @@ test("freeze script (rollback plan 3.2): dry run changes nothing; --apply refuse
   assert.equal((await reload(V)).processingFailedAt, null, "dry run changed nothing");
   assert.equal((await reload(W)).batchStatus, "processing_in_progress");
 
-  // --apply needs the database name and the image ids
+  // --apply needs the database name, the image ids and the maintenance lock id
   assert.notEqual(runFreezeScript(["--apply"]).status, 0);
   const receiptDir = fs.mkdtempSync(path.join(os.tmpdir(), "as-freeze-receipt-"));
-  const args = ["--apply", "--expect-db=batch_rollback_compat_dev", "--from-image=sha256:new-image-example", "--to-image=sha256:15df6aa7b580-example"];
+  const noLock = ["--apply", "--expect-db=batch_rollback_compat_dev", "--from-image=sha256:new-image-example", "--to-image=sha256:15df6aa7b580-example"];
+  assert.equal(runFreezeScript([...noLock, `--receipt=${path.join(receiptDir, "r0.json")}`]).status, 2, "--lock-id is required");
+  // maintenance not locked: refused before anything is read or changed (enforced quiescence)
+  const unlocked = runFreezeScript([...noLock, "--lock-id=rb-not-locked", `--receipt=${path.join(receiptDir, "r0.json")}`]);
+  assert.equal(unlocked.status, 3, unlocked.stdout + unlocked.stderr);
+  assert.match(unlocked.out.refused, /batch maintenance is not locked under rb-not-locked/);
+  assert.equal((await reload(V)).processingFailedAt, null);
+  assert.equal(fs.existsSync(path.join(receiptDir, "r0.json")), false);
+  const lockId = await lockForFreeze();
+  // locked under another id: refused too
+  const other = runFreezeScript([...noLock, "--lock-id=rb-other-lock", `--receipt=${path.join(receiptDir, "r0.json")}`]);
+  assert.equal(other.status, 3);
+  assert.match(other.out.refused, /not locked under rb-other-lock/);
+  const args = [...noLock, `--lock-id=${lockId}`];
   // drain incomplete: refused, nothing changed
   const refused = runFreezeScript([...args, `--receipt=${path.join(receiptDir, "r1.json")}`]);
   assert.equal(refused.status, 3, refused.stdout + refused.stderr);
@@ -367,8 +406,8 @@ test("freeze script (rollback plan 3.2): dry run changes nothing; --apply refuse
   assert.equal((await reload(V)).processingFailedAt, null);
   assert.equal((await reload(W)).batchStatus, "processing_in_progress");
 
-  // the old-protocol batch finishes (drain), then the freeze
-  await BatchDetail.updateOne({ _id: L._id, tenantId: TENANT }, { $set: { batchStatus: "processed" } });
+  // the old-protocol batch finishes (drain: its old worker, which does not know the lock), then the freeze
+  await rawSet(L, { batchStatus: "processed" });
   const receiptFile = path.join(receiptDir, "r2.json");
   const done = runFreezeScript([...args, `--receipt=${receiptFile}`]);
   assert.equal(done.status, 0, done.stdout + done.stderr);
@@ -384,6 +423,7 @@ test("freeze script (rollback plan 3.2): dry run changes nothing; --apply refuse
     assert.match(f.processingFailureReason, /^ROLLBACK_FREEZE: protocol-2 batch .* 1 payment\(s\) posted/);
   }
   for (const b of [W, R]) assert.equal((await reload(b)).postingProtocol, 2, "the freeze keeps the marker");
+  for (const b of [W, R, V]) assert.equal((await reload(b)).maintenanceLockId, lockId, "still held by the lock");
   const receipt = fs.readFileSync(receiptFile, "utf8");
   const parsed = JSON.parse(receipt);
   assert.equal(parsed.kind, "batch-rollback-freeze");
@@ -403,7 +443,10 @@ test("freeze script (rollback plan 3.2): dry run changes nothing; --apply refuse
     assert.equal(o.final[b._id].marker, true);
   }
   assert.deepEqual([await v2Gl(W), await v2Gl(R), await anyGl(V)], [glBefore.W, glBefore.R, glBefore.V]);
-  // and the current code refuses to reset the frozen validation-failed batch (marker): no image processes it
+  // roll forward: the lock is released; the current code still refuses to reset the frozen validation-failed batch
+  // (marker): no image processes it
+  await unlock(lockId);
+  assert.equal((await reload(V)).maintenanceLockId, null);
   const r = await callCrm(ctl.resetBatchValidation, { params: { batchDetailId: String(V._id) }, body: { reason: "after a rollback" } });
   assert.ok(r.status >= 400 && r.status < 500, `reset refused: ${r.status} ${JSON.stringify(r.body)}`);
   const v2After = await reload(V);
@@ -420,12 +463,15 @@ test("the freeze script creates no index or collection, in a dry run or an apply
     }
     return out;
   };
+  // the maintenance lock (its guard document) is the procedure's, created before; the freeze adds nothing
+  const lockId = await lockForFreeze();
   const before = await snap();
   assert.equal(runFreezeScript([]).status, 0);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "as-freeze-receipt-"));
-  const r = runFreezeScript(["--apply", "--expect-db=batch_rollback_compat_dev", "--from-image=sha256:a", "--to-image=sha256:b", `--receipt=${path.join(dir, "r.json")}`]);
+  const r = runFreezeScript(["--apply", "--expect-db=batch_rollback_compat_dev", `--lock-id=${lockId}`, "--from-image=sha256:a", "--to-image=sha256:b", `--receipt=${path.join(dir, "r.json")}`]);
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.deepEqual(await snap(), before);
+  await unlock(lockId);
 });
 
 test("without the freeze, the rollback image queues and processes a validation-failed batch (it does not know the status): no duplicate, since nothing was posted before, but it bypasses the validation; this is why the plan requires the freeze before running it", async () => {
@@ -464,13 +510,16 @@ test("protocol marker is durable and enforced: the payment fence refuses a batch
 test("freeze races: a write during the quiet window before (an active worker or a new submission) refuses with nothing changed; a live worker refuses; a batch submitted after the freeze makes the run incomplete with no receipt", async () => {
   await settle();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "as-freeze-receipt-"));
-  const args = (n) => ["--apply", "--expect-db=batch_rollback_compat_dev", "--from-image=sha256:a", "--to-image=sha256:b", `--receipt=${path.join(dir, `${n}.json`)}`];
-
-  // a worker makes progress while the script watches: refused, nothing changed
+  // fixtures first: under the lock nothing of the current code creates or writes a batch
   const V1 = await validationFailed();
   const busy = await newBatch({ amounts: [700] });
+  const live = await newBatch({ amounts: [900] });
+  const lockId = await lockForFreeze();
+  const args = (n) => ["--apply", "--expect-db=batch_rollback_compat_dev", `--lock-id=${lockId}`, "--from-image=sha256:a", "--to-image=sha256:b", `--receipt=${path.join(dir, `${n}.json`)}`];
+
+  // a worker that does not know the lock makes progress while the script watches: refused, nothing changed
   const r1 = await runFreezeScriptAsync(args("r1"), async (phase) => {
-    if (phase === "quiet-before") await BatchDetail.updateOne({ _id: busy._id, tenantId: TENANT }, { $set: { description: "touched by a worker" } });
+    if (phase === "quiet-before") await rawSet(busy, { description: "touched by a worker" });
   });
   assert.equal(r1.status, 3, r1.stdout + r1.stderr);
   assert.equal(r1.out.quietBefore, false);
@@ -478,26 +527,26 @@ test("freeze races: a write during the quiet window before (an active worker or 
   assert.equal((await reload(V1)).processingFailedAt, null, "nothing changed");
   assert.equal(fs.existsSync(path.join(dir, "r1.json")), false);
 
-  // a new batch submitted while the script watches: refused too
+  // a new batch submitted while the script watches (by a writer that does not know the lock): refused too
   const r2 = await runFreezeScriptAsync(args("r2"), async (phase) => {
-    if (phase === "quiet-before") await newBatch({ amounts: [800] });
+    if (phase === "quiet-before") await rawNewBatch();
   });
   assert.equal(r2.status, 3, r2.stdout + r2.stderr);
   assert.equal((await reload(V1)).processingFailedAt, null);
 
-  // a live worker (progress inside the lease on a batch not waiting for a retry): refused
-  const live = await newBatch({ amounts: [900] });
-  await BatchDetail.updateOne({ _id: live._id, tenantId: TENANT }, { $set: { batchStatus: "processing_in_progress", postingProtocol: 2, processingClaimId: "live", processingProgressAt: new Date(Date.now() + 60000) } });
+  // a live worker that does not know the lock (progress inside the lease on a batch not waiting for a retry): refused
+  await rawSet(live, { batchStatus: "processing_in_progress", postingProtocol: 2, processingClaimId: "live", processingProgressAt: new Date(Date.now() + 60000) });
   const r3 = await runFreezeScriptAsync(args("r3"), () => {});
   assert.equal(r3.status, 3, r3.stdout + r3.stderr);
   assert.match(r3.out.refused, /being processed now/);
   assert.equal((await reload(V1)).processingFailedAt, null);
   assert.equal((await reload(live)).batchStatus, "processing_in_progress", "a live worker's batch is never touched");
-  await BatchDetail.updateOne({ _id: live._id, tenantId: TENANT }, { $set: { batchStatus: "processed" } });
+  await rawSet(live, { batchStatus: "processed" });
 
-  // a batch submitted after the freeze: incomplete, no receipt; what was frozen stays frozen (fail closed)
+  // a batch submitted after the freeze (by a writer that does not know the lock): incomplete, no receipt; what was
+  // frozen stays frozen (fail closed)
   const r4 = await runFreezeScriptAsync(args("r4"), async (phase) => {
-    if (phase === "quiet-after") await newBatch({ amounts: [1000] });
+    if (phase === "quiet-after") await rawNewBatch();
   });
   assert.equal(r4.status, 4, r4.stdout + r4.stderr);
   assert.equal(r4.out.quietAfter, false);
@@ -505,13 +554,36 @@ test("freeze races: a write during the quiet window before (an active worker or 
   assert.equal(fs.existsSync(path.join(dir, "r4.json")), false);
   assert.ok((await reload(V1)).processingFailedAt instanceof Date);
 
-  // quiet: complete, receipt written
-  const r5 = await runFreezeScriptAsync(args("r5"), () => {});
+  // quiet, and the current code's attempts during both windows are refused by the lock (a write matches nothing, a
+  // creation is refused): complete, receipt written
+  const attempts = [];
+  const r5 = await runFreezeScriptAsync(args("r5"), async () => {
+    attempts.push((await BatchDetail.updateOne({ _id: busy._id, tenantId: TENANT }, { $set: { description: "current code" } })).matchedCount);
+    attempts.push(await newBatch({ amounts: [500] }).then(() => "created", (e) => e.code));
+  });
   assert.equal(r5.status, 0, r5.stdout + r5.stderr);
+  assert.deepEqual(attempts, [0, "BATCH_MAINTENANCE", 0, "BATCH_MAINTENANCE"]);
   assert.deepEqual([r5.out.quietBefore, r5.out.quietAfter, r5.out.activeWorkers], [true, true, 0]);
   assert.ok(fs.existsSync(path.join(dir, "r5.json")));
   // a window shorter than two cron intervals is refused before anything is read or changed
   const short = spawnSync(process.execPath, [path.join(repo, "scripts/batch-rollback-freeze.js"), "--quiet-ms=100"], { cwd: repo, env: freezeEnv(), encoding: "utf8", timeout: 60000 });
   assert.equal(short.status, 2);
   assert.match(short.stderr, /shorter than two cron intervals/);
+  await unlock(lockId);
+});
+
+test("the lock does not stop the rollback image: it claims and processes a queued batch the lock holds (stamped), while the current code claims nothing; this is why queued batches need a rule before a rollback (design doc, proposal A)", async () => {
+  await settle();
+  const Q = await newBatch({ amounts: [1100, 1200] });
+  await BatchDetail.updateOne({ _id: Q._id, tenantId: TENANT }, { $set: { batchStatus: "queued" } });
+  const lockId = await lockForFreeze();
+  assert.equal((await reload(Q)).maintenanceLockId, lockId);
+  const current = await job.runBatchProcessing(String(Q._id), TENANT, {});
+  assert.equal(current.code, "BATCH_MAINTENANCE", "the current code claims nothing");
+  assert.equal(await anyGl(Q), 0);
+  const o = runRollbackImage([Q._id], { recoverAfterLease: false });
+  assert.equal(o.final[Q._id].status, "processed", "documented: the rollback image ignores the lock");
+  assert.equal(await anyGl(Q), 2, "posted by the rollback image under its own protocol (each payment once: nothing was posted before)");
+  assert.equal((await reload(Q)).maintenanceLockId, lockId, "the stamp is untouched by it");
+  await unlock(lockId);
 });

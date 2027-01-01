@@ -4,6 +4,7 @@
 // never resumed; graceful shutdown stops at a payment boundary. Throwaway single-node replica set,
 // fictional data. Run: npm run test:node -- src/tests/batchGuardedRecovery.test.mjs
 import test, { after, beforeEach } from "node:test";
+import { seedBatchDetail } from "./helpers/seedBatchDetail.mjs";
 import assert from "node:assert";
 
 const { startLedgerDb, TENANT } = await import("./helpers/ledgerTestDb.mjs");
@@ -26,7 +27,7 @@ let seq = 0;
 
 async function newBatch({ amounts = [1000, 2000, 3000], status = "queued", extra = {} } = {}) {
   seq += 1;
-  return BatchDetail.create({
+  return seedBatchDetail(BatchDetail, {
     tenantId: TENANT,
     type: BATCH_TYPE,
     referenceNumber: `GR-REF-${seq}`,
@@ -101,7 +102,9 @@ test("delays are controlled: 2, 10 and 30 minutes by default, overridable; each 
   await withEnv({ BATCH_RECOVERY_DELAYS_MS: "5,6" }, async () => assert.deepEqual([0, 1, 2].map((i) => rec.recoveryDelayMs(i)), [5, 6, 6]));
   const b = await interruptedAfter(1);
   const w = await reload(b);
-  assert.equal(w.recoveryAttempts, 1);
+  // scheduled, not begun: no attempt counted yet (counted when the retry is claimed, owner 2026-12-31)
+  assert.equal(w.recoveryAttempts, 0);
+  assert.equal(w.recoveryKind, "interruption");
   const delay = w.recoveryNotBefore.getTime() - w.recoveryHistory[0].at.getTime();
   assert.ok(Math.abs(delay - 120000) < 1000, `first delay ${delay}`);
   assert.equal(w.recoveryHistory[0].outcome, "scheduled");
@@ -112,8 +115,8 @@ test("delays are controlled: 2, 10 and 30 minutes by default, overridable; each 
 
 test("the attempt count lives in the database (a restart does not reset it): a batch at 3 attempts is frozen on its next interruption and finance is notified", async () => {
   const b = await interruptedAfter(1);
-  // as if two more attempts had happened before a restart
-  await BatchDetail.updateOne({ _id: b._id, tenantId: TENANT }, { $set: { recoveryAttempts: 3 } });
+  // as if two retries had begun (and been interrupted) before a restart: resuming begins the third
+  await BatchDetail.updateOne({ _id: b._id, tenantId: TENANT }, { $set: { recoveryAttempts: 2 } });
   const realCreate = GL.create.bind(GL);
   GL.create = async () => { const e = new Error("connection reset"); e.name = "MongoNetworkError"; throw e; };
   let run;
@@ -207,7 +210,7 @@ test("concurrent classifiers schedule one attempt (compare-and-set on claim and 
   const all = (await Promise.all([1, 2, 3, 4].map(() => recoverInterruptedBatches()))).flat();
   assert.equal(all.filter((c) => c.outcome === "scheduled").length, 1);
   const w = await reload(b);
-  assert.equal(w.recoveryAttempts, 1);
+  assert.equal(w.recoveryAttempts, 0, "scheduled once; not begun, so no attempt counted yet");
   assert.equal(w.recoveryHistory.length, 1);
 });
 

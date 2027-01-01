@@ -15,7 +15,8 @@
  * the freeze a second window: any write since makes the run incomplete (exit 4, no receipt).
  *
  *   node scripts/batch-rollback-freeze.js [--target-env=dev|uat] [--quiet-ms=<ms>]
- *   node scripts/batch-rollback-freeze.js --apply --expect-db=<db> --from-image=<sha256:...> --to-image=<sha256:...> [--receipt=<path>]
+ *   node scripts/batch-rollback-freeze.js --apply --expect-db=<db> --lock-id=<maintenance lock id> --from-image=<sha256:...> --to-image=<sha256:...> [--receipt=<path>]
+ *   (--apply refuses unless batch maintenance is locked under that id: scripts/batch-maintenance.js begin, lock)
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -37,6 +38,7 @@ async function main() {
   if (apply && (!arg("from-image") || !arg("to-image"))) {
     throw new Error("--apply requires --from-image=<id> (the image being replaced) and --to-image=<id> (the earlier image)");
   }
+  if (apply && !arg("lock-id")) throw new Error("--apply requires --lock-id=<id> of the batch maintenance lock (scripts/batch-maintenance.js begin + lock)");
   const receiptFile = apply ? arg("receipt") || path.resolve(`rollback-freeze-receipt-${new Date().toISOString().replace(/[:.]/g, "-")}.json`) : null;
   if (receiptFile && fs.existsSync(receiptFile)) throw new Error(`receipt ${receiptFile} already exists; nothing changed`);
   const uri = process.env.MONGODB_URI || process.env.MONGO_URI;
@@ -45,8 +47,8 @@ async function main() {
   try {
     const db = assertMigrationTarget(mongoose.connection.name, argv, { apply });
     const quietMs = arg("quiet-ms") ? Number(arg("quiet-ms")) : DEFAULT_QUIET_MS;
-    const result = await rollbackFreeze({ apply, quietMs, onPhase: (p) => console.log(`[rollback-freeze] phase ${p}: watching for writes for ${quietMs} ms`) });
-    const receipt = { kind: "batch-rollback-freeze", database: db, fromImage: arg("from-image") || null, toImage: arg("to-image") || null, ...result };
+    const result = await rollbackFreeze({ apply, lockId: arg("lock-id") || null, quietMs, onPhase: (p) => console.log(`[rollback-freeze] phase ${p}: watching for writes for ${quietMs} ms`) });
+    const receipt = { kind: "batch-rollback-freeze", database: db, lockId: arg("lock-id") || null, fromImage: arg("from-image") || null, toImage: arg("to-image") || null, ...result };
     console.log(JSON.stringify(receipt, null, 2));
     if (result.refused) {
       console.error(`[rollback-freeze] REFUSED: ${result.refused}; no receipt written`);

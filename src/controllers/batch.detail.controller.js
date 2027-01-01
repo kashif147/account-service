@@ -17,6 +17,15 @@ import { enrichBatchDetailWithMembershipStatus } from "../services/batch.members
 import logger from "../config/logger.js";
 import { publisher } from "../rabbitMQ/index.js";
 import { ensureLedgerIntegrity } from "../services/ledgerIntegrityGate.service.js";
+import {
+  BatchMaintenanceError,
+  OUTCOME_UNCERTAIN_CODE,
+  isStamped,
+  isUncertainCommit,
+  maintenanceRefusal,
+  readMaintenanceState,
+  withBatchEntryGuard,
+} from "../services/batch.maintenance.service.js";
 import { BATCH_VALIDATION_FAILED, findPostedTraces } from "../services/batch.validation.service.js";
 import IdempotencyRecord, {
   ensureIdempotencyIndexes,
@@ -376,7 +385,9 @@ export async function createBatchDetail(req, res) {
 
     let batch;
     try {
-      batch = await BatchDetail.create({
+      // a guarded entry (batch maintenance): the batch is created only if no maintenance has begun by the
+      // time it commits, including a request that was already in flight when it began
+      [batch] = await withBatchEntryGuard((session) => BatchDetail.create([{
         tenantId,
         idempotencyKey,
         idempotencyFingerprint,
@@ -397,8 +408,23 @@ export async function createBatchDetail(req, res) {
         ...(req.file && req.file.buffer
           ? { fileImportStatus: "importing", fileImportStartedAt: new Date() }
           : {}),
-      });
+      }], { session }));
     } catch (err) {
+      if (err instanceof BatchMaintenanceError) {
+        if (fileBlobPath) logger.warn({ fileBlobPath }, "[BatchDetail] create refused (batch maintenance); uploaded file left unused");
+        return maintenanceRefusal(res);
+      }
+      if (isUncertainCommit(err)) {
+        // the create may or may not have committed: reconciled by its idempotency key, never assumed
+        const landed = await BatchDetail.findOne({ tenantId, idempotencyKey }).read("primary").lean();
+        if (landed) return respondToRepeatedBatchKey(res, landed, idempotencyFingerprint, tenantId, req);
+        logger.warn({ fileBlobPath: fileBlobPath || null }, "[BatchDetail] create outcome uncertain and not found");
+        return res.status(503).json({
+          success: false,
+          code: OUTCOME_UNCERTAIN_CODE,
+          message: "The batch could not be confirmed as created. Submit again with the same request (same key): it is created at most once.",
+        });
+      }
       // A concurrent request with the same key created the batch first: the unique
       // {tenantId, idempotencyKey} index refused this one. Answer as for any repeat.
       if (err?.code === 11000 && err?.keyPattern?.idempotencyKey) {
@@ -450,6 +476,9 @@ export async function createBatchDetail(req, res) {
     });
   } catch (error) {
     logger.error({ err: error.message }, "[BatchDetail] create error");
+    if (error?.code === "BATCH_TRANSACTIONS_UNAVAILABLE") {
+      return res.status(503).json({ success: false, code: error.code, message: error.message });
+    }
     return res.status(500).json({
       success: false,
       message: "Failed to create batch",
@@ -475,6 +504,7 @@ export async function deleteBatchDetail(req, res) {
     // Mongo + Azure cannot share one transaction; we delete Mongo first and restore
     // the full document if blob removal throws (compensating "rollback").
     const deleted = await BatchDetail.findOneAndDelete(filter).lean();
+    if (!deleted && (await isStamped(batchDetailId))) return maintenanceRefusal(res);
 
     if (deleted) {
       if (deleted.fileBlobPath && azureBlob.isConfigured) {
@@ -490,7 +520,9 @@ export async function deleteBatchDetail(req, res) {
             "[BatchDetail] blob delete failed; restoring batch document"
           );
           try {
-            await BatchDetail.collection.insertOne(deleted);
+            // the restored document keeps the stamp of a maintenance begun meanwhile (the fence then holds it)
+            const m = await readMaintenanceState();
+            await BatchDetail.collection.insertOne(m.lockId ? { ...deleted, maintenanceLockId: m.lockId } : deleted);
           } catch (restoreErr) {
             logger.error(
               {
@@ -848,6 +880,7 @@ export async function resolveBatchException(req, res) {
       },
     );
     if (moved.modifiedCount !== 1) {
+      if (await isStamped(batch._id)) return maintenanceRefusal(res);
       const now = await BatchDetail.findOne({ _id: batch._id, tenantId, isDeleted: false }).lean();
       if (!now) {
         return res.status(404).json({ success: false, message: "Batch not found. Please check the batch ID." });
@@ -1002,6 +1035,8 @@ export async function excludeBatchPaymentsToExceptions(req, res) {
       if (!now) {
         return res.status(404).json({ success: false, message: "Batch not found. Please check the batch ID." });
       }
+      // batch maintenance holds the batch (the fence in the update's filter refused it): nothing changed
+      if (now.maintenanceLockId) return maintenanceRefusal(res);
       if (isFailedProcessing(now)) return res.status(409).json(failedProcessingRefusal(now));
       if (String(now.batchStatus || "").trim().toLowerCase() !== "pending") {
         return res.status(400).json(excludeNotPending(now));
@@ -1388,12 +1423,15 @@ export async function addPaymentToBatch(req, res) {
       );
       if (pushed.modifiedCount === 1) break;
       const now = await BatchDetail.findOne({ _id: batch._id, tenantId })
-        .select("isDeleted batchStatus fileImportStatus fileImportStartedAt batchPayments.idempotencyKey")
+        .select("isDeleted batchStatus fileImportStatus fileImportStartedAt maintenanceLockId batchPayments.idempotencyKey")
         .lean();
       if (now && !now.isDeleted && (now.batchPayments || []).some((p) => p?.idempotencyKey === idempotencyKey)) {
         replayed = true;
         break;
       }
+      // batch maintenance holds the batch (the fence refused the push): nothing added, the key's claim is kept
+      // so the same request completes after the maintenance
+      if (now?.maintenanceLockId) return maintenanceRefusal(res);
       if (!now || now.isDeleted) {
         return res.status(404).json({
           success: false,
@@ -1642,6 +1680,7 @@ export async function resetBatchValidation(req, res) {
       }
     );
     if (reset.matchedCount !== 1) {
+      if (await isStamped(batchDetailId)) return maintenanceRefusal(res);
       return res.status(409).json({ success: false, code: "BATCH_CHANGED", message: "The batch changed while it was being checked. Nothing was changed; reload it." });
     }
     logger.info({ batchDetailId, tenantId, by: userId, code: batch.validationFailureCode }, "[resetBatchValidation] validation-failed batch reset to pending");
@@ -1744,7 +1783,12 @@ export async function processBatchDetail(req, res) {
     // second job on the same batch would post every payment again. The update is a compare-and-set on
     // the status this request read: of concurrent requests only one queues, and a request whose read
     // was overtaken (the batch was queued, claimed by the job or processed since) queues nothing.
-    const queued = await BatchDetail.updateOne(
+    // a guarded entry (batch maintenance): queued only if no maintenance has begun by the time it commits.
+    // queueRequestId identifies this request's write, so an uncertain commit is reconciled by it.
+    const queueRequestId = crypto.randomUUID();
+    let queued;
+    try {
+      queued = await withBatchEntryGuard((session) => BatchDetail.updateOne(
       {
         _id: batchDetailId,
         tenantId,
@@ -1756,6 +1800,7 @@ export async function processBatchDetail(req, res) {
       {
         $set: {
           batchStatus: "queued",
+          queueRequestId,
           queuedBy: userId,
           queuedAt: new Date(),
           processingStartedAt: null,
@@ -1764,9 +1809,24 @@ export async function processBatchDetail(req, res) {
           processedTransactions: 0,
           failedTransactions: 0,
         },
+      },
+      { session }
+      ));
+    } catch (err) {
+      if (err instanceof BatchMaintenanceError) return maintenanceRefusal(res);
+      if (!isUncertainCommit(err)) throw err;
+      const landed = await BatchDetail.exists({ _id: batchDetailId, tenantId, queueRequestId }).read("primary");
+      if (!landed) {
+        return res.status(503).json({
+          success: false,
+          code: OUTCOME_UNCERTAIN_CODE,
+          message: "The batch could not be confirmed as queued. Check its status before submitting again: it is queued at most once.",
+        });
       }
-    );
+      queued = { matchedCount: 1, reconciled: true };
+    }
     if (queued.matchedCount !== 1) {
+      if (await isStamped(batchDetailId)) return maintenanceRefusal(res);
       const now = await BatchDetail.findOne({ _id: batchDetailId, tenantId, isDeleted: false })
         .select("batchStatus fileImportStatus processingFailedAt processedTransactions failedTransactions totalTransactions")
         .lean();
@@ -1826,6 +1886,9 @@ export async function processBatchDetail(req, res) {
     });
   } catch (error) {
     logger.error({ err: error.message }, "[BatchDetail] processBatchDetail");
+    if (error?.code === "BATCH_TRANSACTIONS_UNAVAILABLE") {
+      return res.status(503).json({ success: false, code: error.code, message: error.message });
+    }
     return res.status(500).json({
       success: false,
       message: "Failed to start batch processing",

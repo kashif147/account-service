@@ -4,6 +4,7 @@
 // for reconciliation. Throwaway single-node replica set, fictional data.
 // Run: npm run test:node -- src/tests/batchValidationFailed.test.mjs
 import test, { after, beforeEach } from "node:test";
+import { seedBatchDetail } from "./helpers/seedBatchDetail.mjs";
 import assert from "node:assert";
 
 const { startLedgerDb, TENANT } = await import("./helpers/ledgerTestDb.mjs");
@@ -26,7 +27,7 @@ let seq = 0;
 
 async function newBatch({ amounts = [1000, 2000], status = "queued", extra = {} } = {}) {
   seq += 1;
-  return BatchDetail.create({
+  return seedBatchDetail(BatchDetail, {
     tenantId: TENANT,
     type: BATCH_TYPE,
     referenceNumber: `VF-REF-${seq}`,
@@ -260,5 +261,6 @@ test("route: POST /reset-validation/:id runs CRM-only, the PDP permission and fi
   const iFinance = names.indexOf("requireFinanceWrite");
   assert.ok(iFinance > 0, `finance write in the chain: ${names.join(",")}`);
   assert.equal(names[names.length - 1], "resetBatchValidation");
+  assert.equal(layer.route.stack[layer.route.stack.length - 1].handle.batchMaintenanceWrapped, true, "batch maintenance wrapper (503 while maintenance is not open)");
   assert.ok(names.length >= 4, "CRM, PDP, finance write, handler");
 });

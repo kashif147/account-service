@@ -3,6 +3,7 @@
 // journal event. Throwaway single-node replica set, fictional data.
 // Run: npm run test:node -- src/tests/batchPostingProtocol2.test.mjs
 import test, { after, beforeEach } from "node:test";
+import { seedBatchDetail } from "./helpers/seedBatchDetail.mjs";
 import assert from "node:assert";
 
 const { startLedgerDb, TENANT } = await import("./helpers/ledgerTestDb.mjs");
@@ -21,7 +22,7 @@ let seq = 0;
 
 async function newBatch({ amounts = [1000, 2000, 3000], status = "queued", extra = {} } = {}) {
   seq += 1;
-  return BatchDetail.create({
+  return seedBatchDetail(BatchDetail, {
     tenantId: TENANT,
     type: BATCH_TYPE,
     referenceNumber: `P2-REF-${seq}`,
@@ -242,7 +243,8 @@ test("transactions unavailable mid-batch: the batch stops as interrupted (not fa
   const after = await reload(b);
   assert.equal(after.batchStatus, "processing_in_progress");
   assert.equal(after.recoveryState, "pending");
-  assert.equal(after.recoveryAttempts, 1);
+  // scheduled, not begun: the attempt is counted when the retry is claimed (owner 2026-12-31)
+  assert.equal(after.recoveryAttempts, 0);
   assert.equal(after.processingFailedAt, null);
   assert.equal((await glOf(b)).length, 1);
   assert.equal((await postingsOf(b)).length, 1);
@@ -251,7 +253,9 @@ test("transactions unavailable mid-batch: the batch stops as interrupted (not fa
   const { claimDueRecovery } = await import("../services/batch.guardedRecovery.service.js");
   await BatchDetail.updateOne({ _id: b._id, tenantId: TENANT }, { $set: { recoveryNotBefore: new Date(Date.now() - 1000) } });
   const claimId = `claim-${oid()}`;
-  assert.ok(await claimDueRecovery({ claimId }));
+  const claimed = await claimDueRecovery({ claimId });
+  assert.ok(claimed);
+  assert.equal(claimed.recoveryAttempts, 1, "counted when the retry begins");
   const resumed = await runBatchProcessing(String(b._id), TENANT, { alreadyClaimed: true, claimId });
   assert.equal(resumed.success, true, JSON.stringify(resumed));
   assert.equal((await reload(b)).batchStatus, "processed");
