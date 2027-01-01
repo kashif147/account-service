@@ -945,7 +945,9 @@ async function assertWaitingForRetry(id, attempt) {
   const w = await BatchDetail.findOne({ _id: id, tenantId: TA }).lean();
   assert.equal(w.batchStatus, "processing_in_progress", "stays processing_in_progress (refused by earlier images' queue endpoint)");
   assert.equal(w.recoveryState, "pending");
-  assert.equal(w.recoveryAttempts, attempt);
+  // waiting for retry `attempt`: attempts are counted when a retry begins (owner 2026-12-31), so attempt - 1 began
+  assert.equal(w.recoveryAttempts, attempt - 1);
+  assert.equal(w.recoveryKind, "interruption");
   assert.match(String(w.processingClaimId), /^recovery-/, "the dead worker's claim is revoked");
   assert.ok(w.recoveryNotBefore > new Date(), "controlled delay");
   assert.equal(w.processingFailedAt, null);

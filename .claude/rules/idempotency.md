@@ -154,7 +154,13 @@ interruption of a protocol-2 batch (no progress past the lease, transactions una
 a graceful shutdown, any other error) is not frozen: the batch STAYS `processing_in_progress` (refused by every
 earlier image's queue endpoint and claimed by none of their workers; their lease recovery freezes it) with a
 `recovery-` claim (the old worker is fenced out), `recoveryState: "pending"`, `recoveryAttempts` (persisted),
-`recoveryNotBefore` (2 / 10 / 30 min, `BATCH_RECOVERY_DELAYS_MS`) and `recoveryHistory`. Before scheduling it is
+`recoveryNotBefore` (2 / 10 / 30 min, `BATCH_RECOVERY_DELAYS_MS`) and `recoveryHistory`. An attempt is counted
+when a retry is claimed and begins, not when it is scheduled (owner 2026-12-31). A batch maintenance stop at a payment
+boundary is a maintenance deferral (`recoveryKind: "maintenance"`, `maintenanceDeferrals` + 1, history
+`deferred:maintenance`, due at once, never frozen for exhausted attempts): it never counts, neither when recorded nor
+when its resume begins (history `resumed:maintenance`); a guard read failure at the boundary is an interruption. While
+maintenance is not open the lease schedules nothing (`recoverInterruptedBatches` returns at once) and no retry is
+claimed. Before scheduling it is
 reconciled (`checkBatchPostingIntegrity`): an inconsistency freezes it at once, an unreadable check changes
 nothing. A due retry is claimed first by the cron (one compare-and-set, `recoveryState: "resuming"`), runs the
 same job (posted payments replay by their key) and clears the recovery state when processed. A fourth

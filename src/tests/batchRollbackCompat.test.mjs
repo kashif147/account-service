@@ -189,7 +189,8 @@ async function resuming() {
 // frozen after the attempts ran out (BATCH_RECOVERY_EXHAUSTED)
 async function exhausted() {
   const b = await waiting();
-  await BatchDetail.updateOne({ _id: b._id, tenantId: TENANT }, { $set: { recoveryAttempts: 3 } });
+  // two retries began before; this claim begins the third (counted when it begins, owner 2026-12-31)
+  await BatchDetail.updateOne({ _id: b._id, tenantId: TENANT }, { $set: { recoveryAttempts: 2 } });
   await makeDue(b);
   const claimId = `c-${oid()}`;
   assert.ok(await rec.claimDueRecovery({ claimId }));

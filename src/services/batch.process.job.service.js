@@ -28,9 +28,11 @@ export function resetBatchShutdown() {
   shutdownRequested = false;
 }
 class BatchShutdownError extends Error {
-  constructor(message = "graceful shutdown: stopped at a payment boundary") {
+  constructor(message = "graceful shutdown: stopped at a payment boundary", { maintenance = false } = {}) {
     super(message);
     this.name = "BatchShutdownError";
+    // stopped because batch maintenance began (not a failure): a maintenance deferral, never an attempt
+    this.maintenance = maintenance;
   }
 }
 // runs of this process (cron and consumer path): a maintenance acknowledgement reports whether any is running
@@ -395,8 +397,13 @@ async function runBatchProcessingCounted(
   try {
     for (let i = 0; i < batchPayments.length; i += 1) {
       if (shutdownRequested) throw new BatchShutdownError();
-      // batch maintenance (uncached): stop at this boundary, no transaction open; a read failure also stops
-      if (!(await readMaintenanceState()).open) throw new BatchShutdownError("batch maintenance: stopped at a payment boundary");
+      // batch maintenance (uncached): stop at this boundary, no transaction open. Maintenance begun: a
+      // maintenance deferral; a read failure also stops, as an interruption (the state is not known)
+      const maint = await readMaintenanceState();
+      if (!maint.open) {
+        if (maint.state === "unreadable") throw new BatchShutdownError("batch maintenance state unreadable: stopped at a payment boundary");
+        throw new BatchShutdownError(`batch maintenance (${maint.state}): stopped at a payment boundary`, { maintenance: true });
+      }
       const payment = batchPayments[i];
       const out = await postBatchPaymentV2({ batch, claimId, payment, index: i, paymentDate });
       if (out.state === "posted") results.push({ index: i, paymentId: String(payment._id), docNo: out.docNo, replayed: out.replayed });
@@ -467,9 +474,14 @@ async function runBatchProcessingCounted(
         batchDetailId,
         claimId,
         cause,
+        kind: err?.maintenance ? "maintenance" : "interrupted",
         publish: (eventType, b, payload) => event(eventType, payload),
       }).catch((e) => ({ outcome: "error", error: e }));
       const c = await counts().catch(() => ({ processed: 0, failed: 0 }));
+      if (out.outcome === "deferred") {
+        // not failed: resumed after the maintenance is released (no completion event, no attempt spent)
+        return { success: false, interrupted: true, maintenanceDeferred: true, code: MAINTENANCE_CODE, message: cause, ...c };
+      }
       if (out.outcome === "scheduled") {
         return { success: false, interrupted: true, recoveryScheduled: true, recoveryAttempt: out.attempt, message: cause, ...c };
       }
