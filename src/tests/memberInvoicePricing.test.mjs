@@ -264,7 +264,10 @@ test("a later catalogue change does not alter an invoice already posted (price c
   assert.equal(invoicedCents(inv[0]), PRICE);
 });
 
-test("zero vs missing: a 0 from the hard-coded fallback ('Student', not a no-fee category) is a MISSING price, not no fee", async () => {
+// The fallback table lists Student as 0, but `defaultFees[name] || 50000` turns that 0 into EUR 500, so today the
+// fallback never yields 0; the handler's zero check (no fee only for a no-fee category or a catalogue 0) keeps a
+// fallback 0 from ever meaning "no fee" should that change.
+test("zero vs missing: a category with no catalogue entry ('Student', not a no-fee category) waits as a missing price; a catalogue price of 0 is no fee", async () => {
   const ev = event("Student");
   await listener.handleMemberCreated(ev, deps());
   const job = await jobOf(ev);
