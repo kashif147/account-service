@@ -704,7 +704,7 @@ test("rounding follows the existing portal guard rule exactly", async () => {
     },
     {
       fetchMyApplicationSubscription: async () => ({ membershipCategory: "General Nurse", paymentType: "Direct Debit" }),
-      getMembershipPricing: async () => ({ annualFee: 30002 }),
+      getMembershipPricing: async () => ({ annualFee: 30002, priceSource: "catalogue" }),
     },
   );
   assert.deepEqual(r.allowed, [7501, 30002]);
