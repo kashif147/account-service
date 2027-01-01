@@ -122,7 +122,7 @@ function portalCaller(tenantId, userId, rawHeaders = {}) {
     },
   };
 }
-const catalogue = { getMembershipPricing: async ({ tenantId, categoryName }) => ({ annualFee: tenantId && /general all grades/i.test(categoryName) ? ANNUAL : null }) };
+const catalogue = { getMembershipPricing: async ({ tenantId, categoryName }) => (tenantId && /general all grades/i.test(categoryName) ? { annualFee: ANNUAL, priceSource: "catalogue" } : { annualFee: 50000, priceSource: "fallback" }) };
 function guardApp({ tenantId = A, userId = "user-A", applicationId, amount, metadata = {}, raw } = {}) {
   return assertIntentAuthorized(
     {

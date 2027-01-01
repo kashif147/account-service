@@ -169,18 +169,24 @@ export async function assertIntentAuthorized(
     }
     const today = new Date().toISOString().split("T")[0];
     let annualFee = null;
+    let priceSource = null;
     try {
-      ({ annualFee } = await getMembershipPricing({
+      ({ annualFee, priceSource } = await getMembershipPricing({
         categoryName,
         subscriptionDetails: {},
         startDate: today,
         tenantId,
         applicationId,
         referenceIsoDate: today,
+        // D9 (P1, owner 2027-01-02): the price of exactly this category (same rule as the invoice, D7)
+        requireExactProduct: true,
       }));
     } catch {
       annualFee = null;
     }
+    // D9: only a catalogue price is payable. The resolver's hard-coded default (EUR 500 for most categories,
+    // priceSource "fallback") is not a price: accepting it took payments the invoice (D7) would never match.
+    if (priceSource !== "catalogue") annualFee = null;
     if (!Number.isInteger(annualFee) || annualFee <= 0) {
       throw AppError.badRequest(
         "No payable catalogue price for this membership category",

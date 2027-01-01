@@ -303,7 +303,7 @@ test("C06-E reconcileStripeEvent with scopeToTenantId pins the lookup and refuse
 // own application record (portal-service); member payments are capped at the outstanding
 // balance. Full matrix: paymentContract.test.js.
 const pricingDeps = (annualFee = 32600, mine = { profileId: "prof-A", membershipNumber: "M-A" }) => ({
-  getMembershipPricing: async ({ tenantId }) => ({ annualFee: tenantId ? annualFee : null }),
+  getMembershipPricing: async ({ tenantId }) => ({ annualFee: tenantId ? annualFee : null, priceSource: tenantId ? "catalogue" : "fallback" }),
   fetchMyPortalProfile: async () => mine,
   fetchMyApplicationSubscription: async () => ({ membershipCategory: "General All Grades", paymentType: "Direct Debit" }),
   getMemberOutstandingCents: async () => 10000,
@@ -443,7 +443,9 @@ test("H11-G createIntent (real) rejects a 1-cent portal application payment befo
     );
   };
   const productFilters = [];
-  const r1 = patch(Product, { findOne: (f) => (productFilters.push(f), q({ _id: "prod-1", code: "GAG", name: "General All Grades" })) });
+  // D7/D9: the guard's exact product lookup uses find; both are captured
+  const gag = { _id: "prod-1", code: "GAG", name: "General All Grades" };
+  const r1 = patch(Product, { findOne: (f) => (productFilters.push(f), q(gag)), find: (f) => (productFilters.push(f), q([gag])) });
   const r2 = patch(Pricing, { findOne: () => q({ _id: "pr-1", price: 32600, isActive: true }) });
   const r3 = patch(CoA, { findOne: () => q({ code: "4000" }) });
   const r4 = patch(Payment, { findOne: () => { throw new Error("STOP_AFTER_GUARD"); } });
