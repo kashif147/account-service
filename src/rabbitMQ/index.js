@@ -18,8 +18,6 @@ import {
   handleApplicationEvent,
   BATCH_PROCESS_EVENTS,
 } from "./events/index.js";
-import { runBatchProcessing } from "../services/batch.process.job.service.js";
-import { resolveLedgerEventTenant } from "../helpers/eventTenant.js";
 import {
   handleCrmUserCreated,
   handleCrmUserUpdated,
@@ -42,6 +40,7 @@ import {
 import { handleSubscriptionCategoryChanged } from "./listeners/subscription.category.change.listener.js";
 import provisioningStepListener from "./listeners/provisioning.step.listener.cjs";
 import { processEventCancellationRefunds } from "../services/eventCancellationRefund.service.js";
+import { handleBatchProcessRequested } from "../handlers/batchProcessRequested.handler.js";
 
 const { setupProvisioningStepConsumer } = provisioningStepListener;
 
@@ -469,71 +468,10 @@ export async function setupConsumers() {
       BATCH_PROCESS_EVENTS.BATCH_PROCESS_REQUESTED,
     ]);
 
-    consumer.registerHandler(
-      BATCH_PROCESS_EVENTS.BATCH_PROCESS_REQUESTED,
-      async (payload) => {
-        const data = payload.data || payload;
-        const { batchDetailId, userId } = data;
-        // Envelope tenant canonical; mismatch with data.tenantId is quarantined (throws).
-        // runBatchProcessing additionally refuses a tenant that differs from the batch's own.
-        const tenantId = resolveLedgerEventTenant(payload, {
-          logger,
-          eventType: BATCH_PROCESS_EVENTS.BATCH_PROCESS_REQUESTED,
-        });
-        if (!batchDetailId) {
-          logger.error("[BatchProcess] Missing batchDetailId in payload");
-          return;
-        }
-        const result = await runBatchProcessing(
-          batchDetailId,
-          tenantId || null,
-          {}
-        );
-        if (["BATCH_MAINTENANCE", "BATCH_OUTCOME_UNCERTAIN", "BATCH_SHUTDOWN_DEFERRED"].includes(result.code)) {
-          // deferred, not failed: batch maintenance is in progress (or the claim's commit outcome was uncertain
-          // and no claim is found), nothing of this run was claimed and the batch stays as it is (a queued batch
-          // is claimed by the cron after the maintenance is released; a claim that did land after all is
-          // recovered by the lease); no completion event
-          logger.warn({ batchDetailId, alert: "BATCH_MAINTENANCE" }, "[BatchProcess] deferred: batch maintenance in progress");
-          return;
-        }
-        if (result.code === "LEDGER_INTEGRITY_UNCONFIRMED") {
-          // deferred, not failed: nothing was claimed or posted and the batch stays queued for the cron,
-          // so no completion event (it would tell finance users the batch failed)
-          logger.error({ batchDetailId, alert: "LEDGER_INTEGRITY_UNCONFIRMED" }, "[BatchProcess] deferred: ledger integrity not confirmed");
-          return;
-        }
-        await publisher.publish(
-          BATCH_PROCESS_EVENTS.BATCH_PROCESS_COMPLETED,
-          {
-            batchDetailId,
-            userId: userId || null,
-            tenantId: tenantId || null,
-            success: result.success,
-            processed: result.processed,
-            failed: result.failed,
-            message: result.message,
-          },
-          {
-            tenantId: tenantId || undefined,
-            exchange: "batch.events",
-            routingKey: BATCH_PROCESS_EVENTS.BATCH_PROCESS_COMPLETED,
-            metadata: { service: "account-service", version: "1.0" },
-          }
-        );
-        if (result.success) {
-          logger.info(
-            { batchDetailId, processed: result.processed, failed: result.failed },
-            "[BatchProcess] Completed batch"
-          );
-        } else {
-          logger.warn(
-            { batchDetailId, message: result.message },
-            "[BatchProcess] Batch failed"
-          );
-        }
-      }
-    );
+    // the job publishes the batch's own completion event; the consumer publishes none (D4, see the handler)
+    consumer.registerHandler(BATCH_PROCESS_EVENTS.BATCH_PROCESS_REQUESTED, async (payload) => {
+      await handleBatchProcessRequested(payload, { eventType: BATCH_PROCESS_EVENTS.BATCH_PROCESS_REQUESTED });
+    });
 
     await consumer.consume(BATCH_PROCESS_QUEUE, { prefetch: 1 });
     logger.info({ queue: BATCH_PROCESS_QUEUE }, "Batch process consumer ready");
