@@ -153,7 +153,7 @@ export async function runMemberInvoiceJobAttempt({ jobId, tenantId }, deps) {
       const since = job.awaitingPricingSince || at;
       const alertEveryMs = deps.pricingAlertIntervalMs ?? MEMBER_INVOICE_PRICING_ALERT_INTERVAL_MS;
       const alertDue = !job.pricingAlertedAt || at.getTime() - new Date(job.pricingAlertedAt).getTime() >= alertEveryMs;
-      const fields = { tenantId: job.tenantId, jobId: String(job._id), invoiceKey: job.invoiceKey, docNo: job.docNo, memberId: job.memberId, categoryName: job.categoryName, dateJoined: job.dateJoined, productMatch: err.productMatch ?? null, awaitingPricingSince: since, recheckInMs: recheckMs, err: message };
+      const fields = { kind: job.kind ?? "membership_invoice", tenantId: job.tenantId, jobId: String(job._id), invoiceKey: job.invoiceKey, docNo: job.docNo, memberId: job.memberId, categoryName: job.categoryName, dateJoined: job.dateJoined, productMatch: err.productMatch ?? null, awaitingPricingSince: since, recheckInMs: recheckMs, err: message };
       if (alertDue) {
         deps.logger.error(
           { alert: "MEMBER_INVOICE_PRICING_MISSING", ...fields },
