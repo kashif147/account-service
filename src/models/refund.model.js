@@ -39,7 +39,9 @@ const RefundSchema = new Schema(
     glDocNo: { type: String, sparse: true, index: true },
     glStatus: {
       type: String,
-      enum: ["posted", "gl_failed"],
+      // pending: an event-cancellation Refund recorded with its key whose ledger entry is not posted yet (its
+      // durable job completes it); posted; gl_failed: the ledger refused the entry (left for finance)
+      enum: ["pending", "posted", "gl_failed"],
       required: false,
     },
   },
@@ -67,7 +69,7 @@ RefundSchema.index({ tenantId: 1, createdAt: -1 });
 // One event-cancellation Refund per payment (P0, owner 2026-12-31). Partial: rows without the key (every other
 // refund, and event-cancellation refunds created before this change) are not indexed. autoIndex is off in
 // production, so it is created explicitly (ensureEventCancellationRefundIndex, at startup and on demand);
-// until it is confirmed the consumer refunds nothing (the message is retried).
+// until it is confirmed nothing is refunded (the stored refund jobs wait for it).
 export const EVENT_CANCELLATION_KEY_INDEX = "tenant_eventCancellationKey_unique";
 const EVENT_CANCELLATION_KEY_SPEC = { tenantId: 1, eventCancellationKey: 1 };
 const EVENT_CANCELLATION_KEY_OPTS = {

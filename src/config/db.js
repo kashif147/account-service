@@ -78,6 +78,9 @@ export async function connectDB(
     const { ensureEventCancellationRefundIndex } = await import("../models/refund.model.js");
     const ok = await ensureEventCancellationRefundIndex();
     logger.info({ collection: "refunds", uniqueIndexConfirmed: ok }, "Event-cancellation refund key index ensured");
+    const { ensureEventRefundJobIndexes } = await import("../models/eventRefundJob.model.js");
+    const jobsOk = await ensureEventRefundJobIndexes();
+    logger.info({ collection: "eventrefundjobs", uniqueIndexConfirmed: jobsOk }, "Event refund job indexes ensured");
   } catch (e) {
     logger.warn({ err: e.message, collection: "refunds" }, "Event-cancellation refund key index creation failed");
   }

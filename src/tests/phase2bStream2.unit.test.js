@@ -696,6 +696,32 @@ test("H29-D invoice() forwards the trusted tenant to postBalancedJournal (source
 
 // ======================= H-27 event-cancellation refunds =======================
 
+function memJobStore() {
+  const rows = new Map();
+  let n = 0;
+  return {
+    ensureReady: async () => true,
+    accept: async (a) => {
+      const k = `${a.tenantId}|${a.paymentId}`;
+      if (!rows.has(k)) rows.set(k, { _id: `job-${++n}`, ...a, status: "pending", attempts: 0, nextAttemptAt: a.now, history: [] });
+      return { ...rows.get(k) };
+    },
+    claim: async ({ jobId, tenantId, now, claimId }) => {
+      const j = [...rows.values()].find((r) => r._id === jobId && r.tenantId === tenantId);
+      if (!j || j.status !== "pending" || j.nextAttemptAt > now) return null;
+      Object.assign(j, { status: "processing", claimId, claimedAt: now, attempts: j.attempts + 1 });
+      return { ...j };
+    },
+    finish: async ({ job, set }) => {
+      const j = [...rows.values()].find((r) => r._id === job._id && r.claimId === job.claimId && r.status === "processing");
+      if (!j) return false;
+      Object.assign(j, set, { claimId: null });
+      return true;
+    },
+    due: async () => [],
+  };
+}
+
 function refundDeps({ payments: paymentDocs = {}, refundedTotal = 0 } = {}) {
   const calls = { stripe: [], refundCreate: [], paymentFind: [], paymentUpdate: [] };
   return {
@@ -726,6 +752,15 @@ function refundDeps({ payments: paymentDocs = {}, refundedTotal = 0 } = {}) {
       // the unique event-cancellation key index (P0, 2026-12-31): confirmed here (its behaviour is tested on a
       // real replica set in eventCancellationRefundIdempotency.test.mjs)
       ensureRefundKeyIndex: async () => true,
+      // durable refund jobs (D2 follow-up): an in-memory store with the Mongo store's contract (the real one is
+      // tested on a replica set in eventCancellationRefundIdempotency.test.mjs)
+      jobs: memJobStore(),
+      now: () => new Date(),
+      sleep: async () => {},
+      intakeMaxWaitMs: 0,
+      retryDelaysMs: [60e3],
+      maxAttempts: 2,
+      leaseMs: 5 * 60e3,
     },
   };
 }
