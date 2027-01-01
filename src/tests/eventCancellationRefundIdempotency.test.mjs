@@ -132,6 +132,7 @@ test("P0 Stripe payment: copies at once call Stripe with one idempotency key and
   const stripeCalls = [];
   const fakeStripe = {
     refunds: {
+      list: async () => ({ data: [] }), // the copies all read before any refund exists (the race)
       create: async (params, opts) => {
         stripeCalls.push(opts.idempotencyKey);
         return { id: `re_fictional_${opts.idempotencyKey}`, charge: "ch_fictional" }; // Stripe: same key, same refund
@@ -146,6 +147,42 @@ test("P0 Stripe payment: copies at once call Stripe with one idempotency key and
   assert.equal(refunds.length, 1);
   assert.equal(await GL.countDocuments({ tenantId: TENANT, docNo: `RFD-EVT-${refunds[0]._id}` }), 1);
   assert.equal((await Payment.findById(p._id).lean()).status, "refunded");
+});
+
+test("provider: a Stripe refund made but never recorded (crash) is adopted on a late replay - no second Stripe refund, even after the idempotency key expired", async () => {
+  const p = await newPayment({ mode: "stripe" });
+  const made = []; // the fake forgets idempotency keys (as Stripe does after 24 hours): every create is a new refund
+  const fakeStripe = {
+    refunds: {
+      list: async ({ payment_intent }) => ({ data: made.filter((r) => r.payment_intent === payment_intent) }),
+      create: async (params) => {
+        const r = { id: `re_fictional_${made.length + 1}`, charge: "ch_fictional", status: "succeeded", payment_intent: params.payment_intent, metadata: params.metadata, amount: params.amount };
+        made.push(r);
+        return r;
+      },
+    },
+  };
+  const base = { ...barrierDeps(1).deps, Refund, getStripe: () => fakeStripe };
+  // first delivery: Stripe refunds, then the process dies before the Refund is recorded
+  const crashing = { ...base, Refund: { ...base.Refund, findOne: (...a) => Refund.findOne(...a), aggregate: (...a) => Refund.aggregate(...a), create: async () => { throw new Error("simulated crash after the Stripe refund"); } } };
+  const first = await svc.processEventCancellationRefunds(payloadFor(p), crashing);
+  assert.equal(first.results[0].error, "refund_failed");
+  assert.equal(made.length, 1, "one Stripe refund made");
+  assert.equal((await refundsOf(p)).length, 0, "not recorded");
+  // a replay long after (key expired): the existing Stripe refund is found and recorded, none created
+  const second = await svc.processEventCancellationRefunds(payloadFor(p), base);
+  assert.ok(!second.results[0].error, JSON.stringify(second));
+  assert.equal(made.length, 1, "no second Stripe refund");
+  const refunds = await refundsOf(p);
+  assert.equal(refunds.length, 1);
+  assert.equal(refunds[0].stripe.refundId, "re_fictional_1");
+  assert.equal(await GL.countDocuments({ tenantId: TENANT, docNo: `RFD-EVT-${refunds[0]._id}` }), 1);
+  // and a Stripe refund of an earlier version (metadata eventId + registrationId, no key) is recognised too
+  const p2 = await newPayment({ mode: "stripe" });
+  made.push({ id: "re_fictional_old", status: "succeeded", payment_intent: p2.stripe.paymentIntentId, metadata: { eventId: "EVT-FICTIONAL", registrationId: p2.registrationId }, amount: 5000 });
+  await svc.processEventCancellationRefunds(payloadFor(p2), base);
+  assert.equal(made.length, 2, "no new Stripe refund for the earlier version's refund");
+  assert.equal((await refundsOf(p2))[0].stripe.refundId, "re_fictional_old");
 });
 
 test("lost effect: a crash after the Refund was recorded and before its ledger entry is completed on redelivery, once; later deliveries change nothing", async () => {

@@ -39,6 +39,14 @@ const defaultDeps = { Payment, Refund, getStripe, postBalancedJournal, logger, e
 // returns the existing entry instead of posting again.
 export const eventCancellationKey = (paymentId) => `evtcancel:${String(paymentId)}`;
 const isDuplicateKey = (err) => err?.code === 11000 || err?.code === 11001;
+/** A Stripe refund this handler made for the payment: by key (this version) or by event + registration (earlier
+ * versions set only those), and not failed / canceled. */
+function isOurStripeRefund(r, { paymentId, eventId, registrationId }) {
+  if (!r || ["failed", "canceled"].includes(r.status)) return false;
+  const m = r.metadata || {};
+  if (m.eventCancellationKey) return m.eventCancellationKey === eventCancellationKey(paymentId);
+  return m.eventId != null && String(m.eventId) === String(eventId) && m.registrationId != null && String(m.registrationId) === String(registrationId);
+}
 
 /** The event-cancellation Refund of this payment: by key, or (created before the key existed) by reason. */
 function findEventCancellationRefund({ tenantId, paymentId, deps }) {
@@ -266,10 +274,20 @@ async function refundOneCandidate({ tenantId, eventId, candidate, deps }) {
       return { registrationId, skipped: true, reason: "missing_payment_intent" };
     }
     const stripe = deps.getStripe();
-    const stripeRefund = await stripe.refunds.create(
-      { payment_intent: payment.stripe.paymentIntentId, amount, metadata: { eventId, registrationId } },
-      { idempotencyKey: `event-cancel-refund:${paymentId}` },
-    );
+    // A Stripe refund may exist without its Refund (a crash between the two, then a redelivery or a dead-letter
+    // replay). Stripe's idempotency key returns that refund only while the key is kept (at least 24 hours), so the
+    // payment intent's refunds are checked first and an event-cancellation refund found there is adopted instead
+    // of asking Stripe again: no second provider refund, however late the replay.
+    const listed = await stripe.refunds.list({ payment_intent: payment.stripe.paymentIntentId, limit: 100 });
+    let stripeRefund = (listed?.data || []).find((r) => isOurStripeRefund(r, { paymentId, eventId, registrationId })) || null;
+    if (stripeRefund) {
+      deps.logger.warn({ tenantId, registrationId, paymentId, stripeRefundId: stripeRefund.id }, "Event cancellation refund: adopted an existing Stripe refund (no second refund)");
+    } else {
+      stripeRefund = await stripe.refunds.create(
+        { payment_intent: payment.stripe.paymentIntentId, amount, metadata: { eventId, registrationId, eventCancellationKey: eventCancellationKey(paymentId) } },
+        { idempotencyKey: `event-cancel-refund:${paymentId}` },
+      );
+    }
 
     const made = await createOrAdoptRefund({ tenantId, paymentId, deps, doc: {
       tenantId,

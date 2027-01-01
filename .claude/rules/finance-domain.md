@@ -53,7 +53,8 @@ guard (P0 fix 2026-12-31): each event-cancellation Refund carries `eventCancella
 startup because `autoIndex` is off in production). The handler first looks the Refund up (by key, or by
 `metadata.reason` for rows created before the key); a concurrent copy that loses the create on the index
 adopts the winner's Refund, so its ledger docNo (`RFD-EVT-{refund id}`) is the same and nothing is posted
-twice. A Refund whose ledger entry was never attempted (`glStatus` unset: a crash between the Refund and
+twice. On the Stripe path the payment intent's refunds are read first and an event-cancellation refund found there is
+adopted (no second provider refund, also after Stripe's idempotency key expired). A Refund whose ledger entry was never attempted (`glStatus` unset: a crash between the Refund and
 its posting) is completed on redelivery under the same docNo (D2, P1); a refused posting (`gl_failed`) is
 left for finance, and so is a Refund created before the key without a ledger outcome (historical: alert
 `EVENT_REFUND_LEDGER_UNCONFIRMED`, never posted automatically). Until the index is confirmed the handler refunds

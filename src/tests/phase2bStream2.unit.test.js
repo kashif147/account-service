@@ -707,7 +707,10 @@ function refundDeps({ payments: paymentDocs = {}, refundedTotal = 0 } = {}) {
         aggregate: async () => (refundedTotal ? [{ total: refundedTotal }] : []),
       },
       getStripe: () => ({
-        refunds: { create: async (args) => (calls.stripe.push(args), { id: "re_1", charge: "ch_1" }) },
+        refunds: {
+          list: async () => ({ data: [] }),
+          create: async (args) => (calls.stripe.push(args), { id: "re_1", charge: "ch_1" }),
+        },
       }),
       postBalancedJournal: async () => ({ docNo: "RFD-EVT-refund-1" }),
       logger: { info() {}, warn() {}, error() {} },
