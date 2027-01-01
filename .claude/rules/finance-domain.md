@@ -32,6 +32,11 @@ invoice/receipt/write-off/category-change/credit-note posting against `journal.m
 `glTransaction.model.js`, `balance.model.js`, `materializedBalance.model.js`. `coa.model.js` is the
 Chart of Accounts (see `account-service.coas.md` for the seeded code list — e.g. `4900` is the
 generic adjustments/contra-income account used for pro-rata and category-change adjustments).
+Membership invoices (`journal.controller.js` `invoice()`, called by the subscription consumer): the invoice
+`INV-…` and its pro-rata adjustment `INV-…-PRORATA` are posted in ONE ledger transaction (D3, 2027-01-01), so
+both or neither commit; an uncertain commit is resolved by reading both back. Invoices posted before that may lack
+their adjustment: not corrected automatically. Matrix: `src/tests/invoiceProrataAtomic.test.mjs`. Open (D5, P1 financial release blocker, owner 2027-01-01): a
+non-duplicate invoice failure is acknowledged by the consumer and never retried (`docs/design/CONSUMER_REDELIVERY_DEFECTS.md`).
 `journalAdjustment.service.js` + `journalAdjustment.model.js` handle manual finance-team GL
 adjustments (draft → approved workflow, like credit notes). See the `membership-finance-processing`
 skill for the full finance policy/workflow reference and `JOURNAL_ENTRIES_GUIDE.md` in this repo for

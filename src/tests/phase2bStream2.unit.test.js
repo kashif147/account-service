@@ -681,8 +681,17 @@ test("H29-D invoice() forwards the trusted tenant to postBalancedJournal (source
   const src = fs.readFileSync(new URL("../controllers/journal.controller.js", import.meta.url), "utf8");
   const start = src.indexOf("export async function invoice(");
   const body = src.slice(start, src.indexOf("\n}\n", start));
-  // Both invoice postings take the trusted tenant via requireTenantId(req) (Phase 2B-P2).
-  assert.equal((body.match(/tenantId: requireTenantId\(req\)/g) || []).length, 2);
+  // Both invoice postings take the trusted tenant via requireTenantId(req) (Phase 2B-P2). Since D3 (2027-01-01)
+  // it is read once and both entries (invoice and pro-rata adjustment, one transaction) carry it.
+  assert.equal((body.match(/const tenantId = requireTenantId\(req\);/g) || []).length, 1);
+  const inv = body.slice(body.indexOf("const invoiceEntry = {"), body.indexOf("};", body.indexOf("const invoiceEntry = {")));
+  const adj = body.slice(body.indexOf("const prorataEntry = prorata && {"), body.indexOf("};", body.indexOf("const prorataEntry = prorata && {")));
+  for (const entry of [inv, adj]) {
+    assert.ok(entry.length > 0);
+    assert.match(entry, /\n\s+tenantId,\n/);
+  }
+  assert.equal((body.match(/postBalancedJournal\(\{ \.\.\.(invoiceEntry|prorataEntry), session, afterCommit \}\)/g) || []).length, 2);
+  assert.doesNotMatch(body, /req\.body\.tenantId|tenantId\s*[,}]\s*=\s*req\.body|body\.tenantId/);
 });
 
 // ======================= H-27 event-cancellation refunds =======================
