@@ -19,6 +19,7 @@ import { isNoFeeMembershipCategory } from "../helpers/noFeeMembershipCategory.js
 import { resolveLedgerEventTenant } from "../helpers/eventTenant.js";
 import {
   acceptMemberInvoiceJob,
+  MEMBER_INVOICE_PRICE_MISSING,
   memberInvoiceJobDefaults,
   runDueMemberInvoiceJobs,
   runMemberInvoiceJobAttempt,
@@ -708,7 +709,7 @@ export async function postMembershipInvoiceForJob(job) {
   const { tenantId, applicationId, memberId, profileId, docNo } = job;
   // Get income code and annual fee (from pricing if available)
   // Wrap in global limiter to prevent connection pool exhaustion
-  const { incomeCode, annualFee } = await globalDBLimiter(async () => {
+  const { incomeCode, annualFee, priceSource } = await globalDBLimiter(async () => {
     return await getMembershipPricing({
       categoryName: job.categoryName,
       subscriptionDetails: job.subscriptionDetails || {},
@@ -719,6 +720,7 @@ export async function postMembershipInvoiceForJob(job) {
       referenceIsoDate: job.postingDate,
     });
   });
+
 
   if (annualFee === 0) {
     logger.info(
@@ -744,7 +746,19 @@ export async function postMembershipInvoiceForJob(job) {
       { applicationId, memberId, docNo, existingInvoiceId: existingInvoice._id },
       "Invoice already exists - skipping creation (idempotency check)"
     );
-    return { result: "already_invoiced", docNo: existingInvoice.docNo, annualFee };
+    return { result: "already_invoiced", docNo: existingInvoice.docNo, annualFee: priceSource === "catalogue" ? annualFee : null };
+  }
+
+  // D7 (P1, owner 2027-01-02): nothing is posted below except at a catalogue price. A no-fee
+  // category and an invoice that already exists are settled above (neither posts anything).
+  // getMembershipPricing falls back to a hard-coded default fee (EUR 500.00 for most categories) when no product or
+  // price row matches; that amount is never invoiced. The job waits for pricing instead (the runner rechecks it
+  // without using up an attempt, see services/memberInvoiceJob.service.js) and finance is alerted.
+  if (priceSource !== "catalogue" && priceSource !== "no_fee_category") {
+    throw Object.assign(
+      new Error(`no catalogue price for membership category "${job.categoryName ?? ""}" on ${job.dateJoined ?? "the start date"} - invoice not posted`),
+      { code: MEMBER_INVOICE_PRICE_MISSING, awaitingPricing: true },
+    );
   }
 
   logger.info(

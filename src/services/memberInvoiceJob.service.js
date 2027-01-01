@@ -14,6 +14,12 @@ import MemberInvoiceJob, { ensureMemberInvoiceJobIndexes } from "../models/membe
 export const MEMBER_INVOICE_RETRY_DELAYS_MS = Object.freeze([60e3, 5 * 60e3, 15 * 60e3, 30 * 60e3, 60 * 60e3, 120 * 60e3]);
 export const MEMBER_INVOICE_MAX_ATTEMPTS = MEMBER_INVOICE_RETRY_DELAYS_MS.length + 1;
 export const MEMBER_INVOICE_JOB_LEASE_MS = 5 * 60e3; // a claim older than this (its worker died) is taken over
+// D7 (owner 2027-01-02): the work throws an error with this code when no catalogue price exists for the membership.
+// The job then waits for pricing: rechecked every MEMBER_INVOICE_PRICING_RECHECK_MS, never frozen for it, and the
+// check does not use up one of the recovery attempts. Once finance establishes the price, the next recheck posts the
+// invoice (same docNo, posting date and pricing reference date as stored at intake).
+export const MEMBER_INVOICE_PRICE_MISSING = "MEMBER_INVOICE_PRICE_MISSING";
+export const MEMBER_INVOICE_PRICING_RECHECK_MS = 60 * 60e3;
 
 const isDuplicateKey = (err) => err?.code === 11000 || /E11000/.test(String(err?.message || ""));
 
@@ -79,6 +85,7 @@ export const memberInvoiceJobDefaults = Object.freeze({
   retryDelaysMs: MEMBER_INVOICE_RETRY_DELAYS_MS,
   maxAttempts: MEMBER_INVOICE_MAX_ATTEMPTS,
   leaseMs: MEMBER_INVOICE_JOB_LEASE_MS,
+  pricingRecheckMs: MEMBER_INVOICE_PRICING_RECHECK_MS,
 });
 
 /**
@@ -136,6 +143,19 @@ export async function runMemberInvoiceJobAttempt({ jobId, tenantId }, deps) {
   } catch (err) {
     const at = deps.now();
     const message = String(err?.message || err).slice(0, 500);
+    if (err?.code === MEMBER_INVOICE_PRICE_MISSING) {
+      // not a failed attempt: the claim's attempt is handed back, the job waits for pricing (never frozen for it)
+      const recheckMs = deps.pricingRecheckMs ?? MEMBER_INVOICE_PRICING_RECHECK_MS;
+      const since = job.awaitingPricingSince || at;
+      deps.logger.error(
+        { alert: "MEMBER_INVOICE_PRICING_MISSING", tenantId: job.tenantId, jobId: String(job._id), invoiceKey: job.invoiceKey, docNo: job.docNo, memberId: job.memberId, categoryName: job.categoryName, dateJoined: job.dateJoined, awaitingPricingSince: since, recheckInMs: recheckMs, err: message },
+        "member invoice not posted: no catalogue price for the membership category - finance must establish the price; rechecked automatically",
+      );
+      await deps.jobs
+        .finish({ job, set: { status: "pending", attempts: attempt - 1, nextAttemptAt: new Date(at.getTime() + recheckMs), awaitingPricingSince: since, lastError: message }, history: { at, attempt, outcome: "awaiting_pricing", detail: message } })
+        .catch((e) => deps.logger.error({ err: e?.message, jobId: String(job._id) }, "member invoice job: pricing wait not recorded - its lease expiry rechecks it"));
+      return { ...base, error: "price_missing", awaitingPricing: true };
+    }
     const frozenCode = isDefinitiveRefusal(err) ? "MEMBER_INVOICE_REFUSED" : attempt >= deps.maxAttempts ? "MEMBER_INVOICE_RECOVERY_EXHAUSTED" : null;
     if (frozenCode) {
       deps.logger.error(
@@ -159,7 +179,7 @@ export async function runMemberInvoiceJobAttempt({ jobId, tenantId }, deps) {
   try {
     recorded = await deps.jobs.finish({
       job,
-      set: { status: "completed", outcome, completedAt: at, lastError: null },
+      set: { status: "completed", outcome, completedAt: at, lastError: null, awaitingPricingSince: null },
       history: { at, attempt, outcome: "completed", detail: outcome?.result ?? null },
     });
   } catch (e) {
