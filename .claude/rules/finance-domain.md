@@ -57,8 +57,8 @@ twice. A Refund whose ledger entry was never attempted (`glStatus` unset: a cras
 its posting) is completed on redelivery under the same docNo (D2, P1); a refused posting (`gl_failed`) is
 left for finance, and so is a Refund created before the key without a ledger outcome (historical: alert
 `EVENT_REFUND_LEDGER_UNCONFIRMED`, never posted automatically). Until the index is confirmed the handler refunds
-nothing and throws: the middleware retries 3 times (5 / 10 / 15 s), then dead-letters to `accounts.events.events.dlq`
-(replay it once the index exists). Matrix:
+nothing and throws: the middleware acks it and republishes it after 5 / 10 / 15 s (in-process timer, to `events.events`;
+a crash in that window loses it), then dead-letters to `accounts.events.events.dlq` (replay once the index exists). Matrix:
 `src/tests/eventCancellationRefundIdempotency.test.mjs` (throwaway replica set).
 
 # SEPA Direct Debit
