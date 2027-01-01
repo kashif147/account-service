@@ -687,67 +687,71 @@ export async function invoice(req, res, next) {
 
     const year = new Date(date).getFullYear();
     const memoBase = `Subscription ${year} – ${categoryName}`;
+    const tenantId = requireTenantId(req);
 
-    // 1) Full-year invoice
-    const inv = await postBalancedJournal({
+    // The pro-rata adjustment (if any) is computed first, so the invoice and its adjustment are posted together.
+    // D3 (P1, 2027-01-01): they were two separate transactions; a crash between them left the invoice without
+    // its pro-rata credit, and the subscription consumer's redelivery found the invoice and stopped, so the
+    // member's balance stayed wrong. Now both entries commit in ONE ledger transaction, or neither does.
+    let prorata = null;
+    if (joinDate) {
+      const due = prorataFromJoinToYearEnd(annualFee, joinDate); // cents
+      const reduction = annualFee - due; // cents
+      if (reduction > 0) {
+        const { startISO, endISO } = yearBoundsFrom(joinDate);
+        const lastUnusedISO = dayjs(joinDate).subtract(1, "day").format("YYYY-MM-DD");
+        prorata = {
+          reduction,
+          memo: `Adjustment – Pro-rata fee (${categoryName}) credit for unused period ${startISO} → ${lastUnusedISO} (subscription period ${joinDate} → ${endISO})`,
+        };
+      }
+    }
+    const invoiceEntry = {
       date,
       userId: req.ctx?.userId,
-      tenantId: requireTenantId(req),
+      tenantId,
       docType: "Invoice",
       docNo,
       memo: memoBase,
       lines: [
         arLine,
-        {
-          accountCode: incomeCode,
-          dc: "C",
-          amount: annualFee,
-          revenueSubType: "fee",
-          categoryName,
-        },
+        { accountCode: incomeCode, dc: "C", amount: annualFee, revenueSubType: "fee", categoryName },
       ],
-    });
-    const out = [inv];
+    };
+    const prorataEntry = prorata && {
+      date,
+      userId: req.ctx?.userId,
+      tenantId,
+      docType: "Adjustment",
+      docNo: `${docNo}-PRORATA`,
+      memo: prorata.memo,
+      lines: [
+        { accountCode: "4900", dc: "D", amount: prorata.reduction, adjSubType: "prorata-fee-adjustment", categoryName },
+        { accountCode: "1400", dc: "C", amount: prorata.reduction, ...(memberId ? { memberId } : { applicationId }), periodBucket },
+      ],
+    };
 
-    // 2) Daily pro-rata credit if joinDate given
-    // annualFee is in cents, prorata functions now return cents
-    if (joinDate) {
-      const due = prorataFromJoinToYearEnd(annualFee, joinDate); // Returns cents
-      const reduction = annualFee - due; // Both in cents, result is cents
-
-      if (reduction > 0) {
-        const { startISO, endISO } = yearBoundsFrom(joinDate);
-        const lastUnusedISO = dayjs(joinDate)
-          .subtract(1, "day")
-          .format("YYYY-MM-DD");
-        const memo = `Adjustment – Pro-rata fee (${categoryName}) credit for unused period ${startISO} → ${lastUnusedISO} (subscription period ${joinDate} → ${endISO})`;
-        const cn = await postBalancedJournal({
-          date,
-          userId: req.ctx?.userId,
-          tenantId: requireTenantId(req),
-          docType: "Adjustment",
-          docNo: `${docNo}-PRORATA`,
-          memo,
-          lines: [
-            {
-              accountCode: "4900",
-              dc: "D",
-              amount: reduction,
-              adjSubType: "prorata-fee-adjustment",
-              categoryName,
-            },
-            {
-              accountCode: "1400",
-              dc: "C",
-              amount: reduction,
-              ...(memberId ? { memberId } : { applicationId }),
-              periodBucket,
-            },
-          ],
-        });
-        out.push(cn);
-      }
+    let afterCommit = [];
+    let out;
+    try {
+      out = await withLedgerTransaction(async (session) => {
+        afterCommit = []; // this attempt's post-commit work only (the callback may be re-run)
+        const inv = await postBalancedJournal({ ...invoiceEntry, session, afterCommit });
+        const entries = [inv];
+        if (prorataEntry) entries.push(await postBalancedJournal({ ...prorataEntry, session, afterCommit }));
+        return entries;
+      });
+    } catch (err) {
+      // a concurrent posting of the same invoice won, or the commit outcome is unknown: read back, never guessed
+      // (the invoice and its adjustment committed together or not at all)
+      if (!(isDuplicateKeyError(err) || isUncertainCommit(err))) throw err;
+      const inv = await GLTransaction.findOne({ tenantId, docNo }).read("primary").lean();
+      if (!inv) throw err;
+      const adj = prorataEntry ? await GLTransaction.findOne({ tenantId, docNo: prorataEntry.docNo }).read("primary").lean() : null;
+      out = adj ? [inv, adj] : [inv];
+      afterCommit = [];
     }
+    for (const f of afterCommit) f();
 
     res.created(out);
     logInfo("Invoice created successfully", {
@@ -757,6 +761,9 @@ export async function invoice(req, res, next) {
       invoiceCount: out.length,
     });
   } catch (e) {
+    // the request fields are read from req.body here: the names above are scoped to the try block (before
+    // 2027-01-01 this threw a ReferenceError, so every invoice failure escaped next() and its error handling)
+    const { docNo, memberId, applicationId } = req.body || {};
     logError("Invoice creation failed", {
       docNo,
       memberId,
