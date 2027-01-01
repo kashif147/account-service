@@ -73,6 +73,26 @@ function barrierDeps(n, extra = {}) {
   return { calls, deps: { Payment, Refund: RefundProxy, getStripe: () => { throw new Error("no Stripe here"); }, postBalancedJournal, logger: silent, ensureRefundKeyIndex: ensureEventCancellationRefundIndex, ...extra } };
 }
 
+// first in the file: nothing before it has called the check, so the module's cache is still empty
+test("gate: a failed index check is not cached - the next call retries and confirms (fail, then succeed)", async () => {
+  const realCreate = Refund.collection.createIndex;
+  let calls = 0;
+  Refund.collection.createIndex = async function (...a) {
+    calls += 1;
+    if (calls === 1) throw new Error("transient: not primary");
+    return realCreate.apply(this, a);
+  };
+  try {
+    await assert.rejects(ensureEventCancellationRefundIndex(), /transient/);
+    assert.equal(await ensureEventCancellationRefundIndex(), true, "second call retried and confirmed");
+    assert.equal(calls, 2);
+    assert.equal(await ensureEventCancellationRefundIndex(), true, "confirmed result cached");
+    assert.equal(calls, 2);
+  } finally {
+    Refund.collection.createIndex = realCreate;
+  }
+});
+
 test("index: created explicitly and confirmed; partial (rows without the key are not indexed); a second Refund with the same key is refused", async () => {
   assert.equal(await ensureEventCancellationRefundIndex(), true);
   const idx = (await Refund.collection.indexes()).find((i) => i.name === EVENT_CANCELLATION_KEY_INDEX);
