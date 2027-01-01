@@ -29,6 +29,9 @@ const MemberInvoiceJobSchema = new Schema(
   {
     tenantId: { type: String, required: true },
     invoiceKey: { type: String, required: true },
+    // D8: the store also carries category-change adjustments (invoiceKey CATCHG-<subscriptionId>-<adjustmentKey>)
+    kind: { type: String, enum: ["membership_invoice", "category_change"], default: "membership_invoice" },
+    categoryChange: { type: Schema.Types.Mixed, default: null }, // previous/new category and start dates, docNoBase
     applicationId: { type: String, default: null },
     subscriptionId: { type: String, default: null },
     memberId: { type: String, default: null }, // the membership number
@@ -56,7 +59,7 @@ const MemberInvoiceJobSchema = new Schema(
     awaitingPricingSince: { type: Date, default: null },
     pricingAlertedAt: { type: Date, default: null }, // the last MEMBER_INVOICE_PRICING_MISSING alert
     outcome: {
-      result: { type: String, default: null }, // invoiced | already_invoiced | no_fee
+      result: { type: String, default: null }, // invoiced | already_invoiced | no_fee; category_change: posted | no_amount
       docNo: { type: String, default: null },
       annualFee: { type: Number, default: null }, // cents
     },

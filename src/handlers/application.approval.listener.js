@@ -1047,8 +1047,16 @@ async function claimCreditAndRelink({ tenantId, applicationId, memberId }) {
 export const defaultMemberInvoiceDeps = {
   ...memberInvoiceJobDefaults,
   logger,
-  work: (job) => postMembershipInvoiceForJob(job),
-  afterInvoice: (job) => claimCreditAndRelink({ tenantId: job.tenantId, applicationId: job.applicationId, memberId: job.memberId }),
+  // D8: the same job store carries category-change adjustments (kind "category_change"); loaded at call time
+  // (that listener imports this module)
+  work: async (job) =>
+    job.kind === "category_change"
+      ? (await import("../rabbitMQ/listeners/subscription.category.change.listener.js")).postCategoryChangeForJob(job)
+      : postMembershipInvoiceForJob(job),
+  afterInvoice: (job) =>
+    job.kind === "category_change"
+      ? undefined
+      : claimCreditAndRelink({ tenantId: job.tenantId, applicationId: job.applicationId, memberId: job.memberId }),
 };
 
 /**
