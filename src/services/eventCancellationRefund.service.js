@@ -507,13 +507,24 @@ export async function processEventRefundJob({ jobId, tenantId }, deps = defaultD
       refundId: r.refundId ?? null,
       glDocNo: r.glDocNo ?? null,
     };
-    if (r.review) {
-      deps.logger.error({ alert: r.review, tenantId: job.tenantId, jobId: String(job._id), refundId: r.refundId }, "event refund job frozen for finance review");
-      await deps.jobs.finish({ job, set: { status: "review", outcome, frozenAt: at, frozenCode: r.review, lastError: null }, history: { at, attempt, outcome: `frozen:${r.review}` } });
-    } else {
-      await deps.jobs.finish({ job, set: { status: "completed", outcome, completedAt: at, lastError: null }, history: { at, attempt, outcome: "completed", detail: outcome.result } });
+    // The refund's own work is done (or handed to finance). Recording that is separate: if the write fails (a
+    // database blip), the outcome is NOT treated as a failed refund (which could freeze a completed refund as
+    // exhausted); the claim simply expires and the next attempt finds the Refund and its ledger entry and records
+    // the outcome then (idempotent). A write that matches nothing means another worker took the claim over.
+    let recorded;
+    try {
+      if (r.review) {
+        deps.logger.error({ alert: r.review, tenantId: job.tenantId, jobId: String(job._id), refundId: r.refundId }, "event refund job frozen for finance review");
+        recorded = await deps.jobs.finish({ job, set: { status: "review", outcome, frozenAt: at, frozenCode: r.review, lastError: null }, history: { at, attempt, outcome: `frozen:${r.review}` } });
+      } else {
+        recorded = await deps.jobs.finish({ job, set: { status: "completed", outcome, completedAt: at, lastError: null }, history: { at, attempt, outcome: "completed", detail: outcome.result } });
+      }
+    } catch (e) {
+      deps.logger.error({ err: e?.message, jobId: String(job._id), refundId: r.refundId }, "event refund job: outcome not recorded - its lease expiry re-checks it (no second refund)");
+      return { ...r, jobId: String(job._id), attempt, outcomeRecorded: false };
     }
-    return { ...r, jobId: String(job._id), attempt };
+    if (!recorded) deps.logger.warn({ jobId: String(job._id), attempt }, "event refund job: claim taken over by another worker - outcome left to it");
+    return { ...r, jobId: String(job._id), attempt, outcomeRecorded: recorded !== false };
   } catch (err) {
     const at = deps.now();
     const message = String(err?.message || err).slice(0, 500);

@@ -376,6 +376,117 @@ test("the retry schedule stays well inside Stripe's idempotency-key retention (2
   assert.equal(svc.EVENT_REFUND_MAX_ATTEMPTS, svc.EVENT_REFUND_RETRY_DELAYS_MS.length + 1);
 });
 
+// ---------------------------------------------------------------- concurrent workers, restarts, uncertain outcomes
+// (owner 2027-01-01: recovery jobs protected against concurrent workers, duplicate delivery and restarts, including
+// uncertain external refund and ledger outcomes)
+
+test("uncertain Stripe outcome: the refund is made but the call times out -> the retry finds it (no second Stripe refund), records and posts once", async () => {
+  const p = await newPayment({ mode: "stripe" });
+  const stripe = fakeStripe({ forgetKeys: true }); // even without Stripe's key memory
+  const realCreate = stripe.refunds.create;
+  let first = true;
+  stripe.refunds.create = async (...a) => {
+    const r = await realCreate(...a);
+    if (first) { first = false; throw Object.assign(new Error("ETIMEDOUT (fictional)"), { type: "StripeConnectionError" }); }
+    return r;
+  };
+  const d = deps({ Refund, getStripe: () => stripe });
+  const out = await svc.processEventCancellationRefunds(payloadFor(p), d);
+  assert.equal(out.results[0].retryScheduled, true);
+  assert.equal(stripe.made.length, 1, "Stripe made it");
+  assert.equal((await refundsOf(p)).length, 0, "but it was not recorded");
+  await sweepAfter(d, 61e3);
+  assert.equal(stripe.made.length, 1, "no second Stripe refund");
+  const refunds = await refundsOf(p);
+  assert.equal(refunds.length, 1);
+  assert.equal(refunds[0].stripe.refundId, "re_fictional_1");
+  assert.equal(await glCount(), 1);
+  assert.equal((await jobOf(p)).status, "completed");
+});
+
+test("uncertain ledger outcome: the entry commits but the call fails -> the Refund stays pending; the retry finds the entry (same docNo), posts nothing twice", async () => {
+  const p = await newPayment({ mode: "external" });
+  let first = true;
+  const d = deps({ Refund, postBalancedJournal: async (a) => { const r = await postBalancedJournal(a); if (first) { first = false; throw new Error("socket closed after commit (fictional)"); } return r; } });
+  await svc.processEventCancellationRefunds(payloadFor(p), d);
+  assert.equal(await glCount(), 1, "the entry committed");
+  assert.equal((await refundsOf(p))[0].glStatus, "pending", "its outcome unknown to the job");
+  assert.equal((await jobOf(p)).status, "pending");
+  await sweepAfter(d, 61e3);
+  assert.equal(await glCount(), 1, "not posted twice");
+  const [refund] = await refundsOf(p);
+  assert.equal(refund.glStatus, "posted");
+  assert.equal(refund.glDocNo, `RFD-EVT-${refund._id}`);
+  assert.equal((await jobOf(p)).status, "completed");
+});
+
+test("outcome write fails after a completed refund -> not counted as a failure (never frozen as exhausted); the next attempt records it, no second refund", async () => {
+  const p = await newPayment({ mode: "external" });
+  let failFinish = true;
+  const jobs = { ...svc.mongoJobStore, finish: async (a) => { if (failFinish && a.set.status === "completed") { failFinish = false; throw new Error("db blip (fictional)"); } return svc.mongoJobStore.finish(a); } };
+  const d = deps({ Refund, jobs, maxAttempts: 1 }); // even on the last attempt
+  const out = await svc.processEventCancellationRefunds(payloadFor(p), d);
+  assert.equal(out.results[0].outcomeRecorded, false);
+  assert.ok(!out.results[0].error, JSON.stringify(out.results[0]));
+  assert.equal((await refundsOf(p)).length, 1);
+  let job = await jobOf(p);
+  assert.equal(job.status, "processing", "claim left to expire");
+  assert.notEqual(job.frozenCode, "EVENT_REFUND_RECOVERY_EXHAUSTED");
+  // after the lease (a restart, or the sweep), the attempt finds the refund and records the outcome
+  const d2 = deps({ Refund, clock: d._clock, maxAttempts: 7 });
+  await sweepAfter(d2, svc.EVENT_REFUND_JOB_LEASE_MS + 1);
+  job = await jobOf(p);
+  assert.equal(job.status, "completed");
+  assert.equal(job.outcome.reason, "already_refunded");
+  assert.equal((await refundsOf(p)).length, 1);
+  assert.equal(await glCount(), 1);
+});
+
+test("a slow worker whose lease expired: the takeover completes it; the slow worker's late outcome is refused (claim id), nothing twice", async () => {
+  const p = await newPayment({ mode: "stripe" });
+  const stripe = fakeStripe(); // Stripe keeps idempotency keys for at least 24 h: both workers get the same refund
+  const c = clock();
+  let releaseSlow;
+  const slowGate = new Promise((r) => { releaseSlow = r; });
+  let slowEntered;
+  const entered = new Promise((r) => { slowEntered = r; });
+  let slowOnce = true;
+  const slowRefund = RefundWith({ create: async (doc) => { if (slowOnce) { slowOnce = false; slowEntered(); await slowGate; } return Refund.create(doc); } });
+  const dSlow = deps({ Refund: slowRefund, getStripe: () => stripe, clock: c });
+  const job = await svc.mongoJobStore.accept({ tenantId: TENANT, paymentId: String(p._id), registrationId: p.registrationId, eventId: "EVT-FICTIONAL", now: c.now() });
+  const slow = svc.processEventRefundJob({ jobId: job._id, tenantId: TENANT }, dSlow);
+  await entered; // the slow worker holds the claim, Stripe already called, Refund not yet recorded
+  c.advance(svc.EVENT_REFUND_JOB_LEASE_MS + 1);
+  const dFast = deps({ Refund, getStripe: () => stripe, clock: c });
+  const fast = await svc.runDueEventRefundJobs({}, dFast);
+  assert.equal(fast.ran, 1, "taken over after the lease");
+  assert.equal((await jobOf(p)).status, "completed");
+  releaseSlow();
+  const late = await slow;
+  assert.equal(late.outcomeRecorded, false, "the late outcome is refused by its old claim id");
+  assert.equal(stripe.made.length, 1, "one Stripe refund");
+  assert.equal((await refundsOf(p)).length, 1, "one Refund (the slow worker adopted the winner's)");
+  assert.equal(await glCount(), 1);
+  const final = await jobOf(p);
+  assert.equal(final.status, "completed");
+  assert.equal(final.attempts, 2);
+});
+
+test("a restart with nothing in memory: a fresh process (new dependencies) finds the stored job and completes it; a redelivered message adds no work", async () => {
+  const p = await newPayment({ mode: "external" });
+  const c = clock();
+  // the first process stored the job, then died before processing it (no in-memory timer survives)
+  await svc.mongoJobStore.accept({ tenantId: TENANT, paymentId: String(p._id), registrationId: p.registrationId, eventId: "EVT-FICTIONAL", now: c.now() });
+  const fresh = deps({ Refund, clock: c });
+  const swept = await svc.runDueEventRefundJobs({}, fresh);
+  assert.equal(swept.ran, 1);
+  assert.equal((await refundsOf(p)).length, 1);
+  const again = await svc.processEventCancellationRefunds(payloadFor(p), fresh);
+  assert.equal(again.results[0].reason, "job_completed");
+  assert.equal((await refundsOf(p)).length, 1);
+  assert.equal(await glCount(), 1);
+});
+
 // ---------------------------------------------------------------- historical rows stay frozen
 
 test("a refused ledger posting (gl_failed) found later is left for finance: job frozen, nothing posted or created", async () => {
