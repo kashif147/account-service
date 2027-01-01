@@ -33,6 +33,9 @@ const RefundSchema = new Schema(
       enum: ["bank_transfer", "cheque", "credit_card"],
       required: false,
     },
+    /** Event-cancellation refunds only: `evtcancel:{paymentId}`. Unique per tenant (index below), so two
+     *  copies of events.event.cancelled.v1 running at once create ONE Refund for a payment (P0, 2026-12-31). */
+    eventCancellationKey: { type: String },
     glDocNo: { type: String, sparse: true, index: true },
     glStatus: {
       type: String,
@@ -60,6 +63,19 @@ RefundSchema.index(
 );
 
 RefundSchema.index({ tenantId: 1, createdAt: -1 });
+
+// One event-cancellation Refund per payment (P0, owner 2026-12-31). Partial: rows without the key (every other
+// refund, and event-cancellation refunds created before this change) are not indexed. autoIndex is off in
+// production, so it is created explicitly (ensureEventCancellationRefundIndex, at startup and on demand);
+// until it is confirmed the consumer refunds nothing (the message is retried).
+export const EVENT_CANCELLATION_KEY_INDEX = "tenant_eventCancellationKey_unique";
+const EVENT_CANCELLATION_KEY_SPEC = { tenantId: 1, eventCancellationKey: 1 };
+const EVENT_CANCELLATION_KEY_OPTS = {
+  name: EVENT_CANCELLATION_KEY_INDEX,
+  unique: true,
+  partialFilterExpression: { eventCancellationKey: { $type: "string" } },
+};
+RefundSchema.index(EVENT_CANCELLATION_KEY_SPEC, EVENT_CANCELLATION_KEY_OPTS);
 
 const isObjectId = (id) => Types.ObjectId.isValid(id);
 
@@ -191,3 +207,26 @@ export const Refund =
   mongoose.models.Refund || mongoose.model("Refund", RefundSchema);
 
 export default Refund;
+
+let eventKeyIndexReady = false;
+let eventKeyIndexPending = null;
+/**
+ * Creates (if missing) and confirms the unique {tenantId, eventCancellationKey} index. Only this index:
+ * the other declared indexes are left as they are. Cached once confirmed; a failure is retried on the next call.
+ */
+export async function ensureEventCancellationRefundIndex() {
+  if (eventKeyIndexReady) return true;
+  if (!eventKeyIndexPending) {
+    eventKeyIndexPending = (async () => {
+      await Refund.collection.createIndex(EVENT_CANCELLATION_KEY_SPEC, EVENT_CANCELLATION_KEY_OPTS);
+      const idx = await Refund.collection.indexes();
+      eventKeyIndexReady = idx.some(
+        (i) => i.unique === true && JSON.stringify(i.key) === JSON.stringify(EVENT_CANCELLATION_KEY_SPEC) && i.partialFilterExpression,
+      );
+      return eventKeyIndexReady;
+    })().finally(() => {
+      eventKeyIndexPending = null;
+    });
+  }
+  return eventKeyIndexPending;
+}
