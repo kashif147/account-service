@@ -80,3 +80,36 @@ test("a node:test child's log lines never land inside its stdout writes (the pro
     assert.equal((r.out.match(/line \d+-\d+/g) || []).length, 60 * 25, `run ${run}: every log line arrived`);
   }
 });
+
+// Bounded flush (owner 2027-01-02, #82): shutdown must not hang on the log. A reader that NEVER reads (a stuck log
+// collector): the pipe fills, the child's writes stay pending. The process must still exit, within the drain and flush
+// budgets, whatever is lost. Control (the flush before this change): SonicBoom's flushSync retries EAGAIN forever,
+// synchronously (the 1 s cap in flushLogs cannot interrupt it), and pino's own exit handler calls it again.
+function runNeverRead(file, env, { killAfterMs = 10000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const childEnv = { ...process.env, ...env };
+    for (const k of ["MONGO_URI", "MONGODB_URI", "RABBIT_URL", "RABBITMQ_URL"]) delete childEnv[k];
+    const started = Date.now();
+    const child = spawn(process.execPath, [path.join(fixtures, file)], { env: childEnv, stdio: ["ignore", "pipe", "pipe"] });
+    child.stdout.pause(); // never resumed
+    let err = "";
+    child.stderr.on("data", (d) => (err += d));
+    const killer = setTimeout(() => child.kill("SIGKILL"), killAfterMs);
+    child.on("error", reject);
+    child.on("exit", (code, signal) => {
+      clearTimeout(killer);
+      child.stdout.destroy();
+      resolve({ code, signal, ms: Date.now() - started, err });
+    });
+  });
+}
+
+for (const nodeEnv of ["development", "production"]) {
+  test(`shutdown (${nodeEnv} log destination) with a log reader that never reads: the process still exits, bounded (drain 1 s + flush 1 s + start-up)`, async () => {
+    // about 1.5 MB of lines: far more than a pipe holds
+    const r = await runNeverRead("logShutdown.child.mjs", { NODE_ENV: nodeEnv, NOISE: "5000" });
+    assert.equal(r.signal, null, `killed after ${r.ms} ms: the shutdown hung on the log (${r.err.slice(-500)})`);
+    assert.equal(r.code, 0, r.err.slice(-2000));
+    assert.ok(r.ms < 7000, `exit took ${r.ms} ms`);
+  });
+}

@@ -8,7 +8,7 @@ import { prettyFactory } from "pino-pretty";
 //   inside a half-written node:test frame when the pipe was full (pipes are asynchronous on macOS), and the
 //   parent then lost that test's result ("ran but not reported"); its transform stream also held lines back
 //   under backpressure, beyond any flush.
-// - flushLogs() writes out every pending line, in order, before the process ends. SonicBoom's exit-time
+// - flushLogs() writes out every pending line, in order, before the process ends (bounded: see drainSonicBoom). SonicBoom's exit-time
 //   flushSync skips a chunk whose asynchronous write is still in flight and writes the later chunks first, so
 //   the last shutdown lines could come out of order ("exit" before "stop-relay") or not at all; production
 //   (the default pino destination, a SonicBoom on fd 1) is affected too.
@@ -33,20 +33,24 @@ const settle = (fn) =>
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
- * Production destination (pino's default, a SonicBoom 4.x on fd 1, asynchronous): its flush(cb) calls back at
- * once (minLength 0) and its flushSync() skips a chunk whose write is in flight, so neither alone keeps the
- * order. Wait until no write is in flight (SonicBoom's own _writing flag), then write the rest synchronously.
+ * Production destination (pino's default, a SonicBoom 4.x on fd 1, asynchronous, minLength 0): every line is
+ * written asynchronously as soon as the previous write ends, so waiting until nothing is in flight and nothing is
+ * buffered (SonicBoom's own _writing and _len) writes everything, in order. No synchronous write is used: SonicBoom's
+ * flushSync() skips a chunk whose write is in flight (reordering) and, on a pipe nobody reads, retries EAGAIN
+ * forever inside one synchronous call (every 100 ms), which no timer can interrupt. Bounded (owner 2027-01-02): if
+ * lines are still pending at the deadline they are given up, and pino's own exit handler (which calls flushSync
+ * again at process exit) is disarmed for this stream, the same way pino disarms it when the stream closes; so a
+ * stuck log reader costs at most timeoutMs and a few lines, never the shutdown.
  */
 async function drainSonicBoom(dest, deadline) {
-  if (!dest || typeof dest.flushSync !== "function" || !("_writing" in dest)) return;
-  while (dest._writing && Date.now() < deadline) await pause(2);
-  if (!dest._writing) {
-    try {
-      dest.flushSync();
-    } catch {
-      // nothing more can be done at exit
-    }
-  }
+  if (!dest || typeof dest.flushSync !== "function" || !("_writing" in dest) || !("_len" in dest)) return;
+  while ((dest._writing || dest._len > 0) && Date.now() < deadline) await pause(2);
+}
+
+/** Called synchronously right before the process may exit: a stream still holding lines can no longer block it. */
+function disarmExitFlushIfPending(dest) {
+  if (!dest || typeof dest.flushSync !== "function" || !("_writing" in dest) || !("_len" in dest)) return;
+  if (dest._writing || dest._len > 0) dest.flushSync = () => {};
 }
 
 /**
@@ -66,6 +70,8 @@ export async function flushLogs({ timeoutMs = 1000 } = {}) {
   })();
   await Promise.race([work, cap]);
   clearTimeout(timer);
+  // whichever finished first (the callers exit right after this resolves)
+  disarmExitFlushIfPending(logger[pino.symbols.streamSym]);
 }
 
 export default logger;
