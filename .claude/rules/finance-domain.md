@@ -57,10 +57,14 @@ twice. On the Stripe path the payment intent's refunds are read first and an eve
 adopted (no second provider refund, also after Stripe's idempotency key expired). A Refund whose ledger entry was never attempted (`glStatus` unset: a crash between the Refund and
 its posting) is completed on redelivery under the same docNo (D2, P1); a refused posting (`gl_failed`) is
 left for finance, and so is a Refund created before the key without a ledger outcome (historical: alert
-`EVENT_REFUND_LEDGER_UNCONFIRMED`, never posted automatically). Until the index is confirmed the handler refunds
-nothing and throws: the middleware acks it and republishes it after 5 / 10 / 15 s (in-process timer, to `events.events`;
-a crash in that window loses it), then dead-letters to `accounts.events.events.dlq` (replay once the index exists). Matrix:
-`src/tests/eventCancellationRefundIdempotency.test.mjs` (throwaway replica set).
+`EVENT_REFUND_LEDGER_UNCONFIRMED`, never posted automatically). Durable recovery (D2, 2027-01-01): the handler first stores one job per payment (`models/eventRefundJob.model.js`,
+`eventrefundjobs`, unique `{tenantId, paymentId}`, created explicitly) and acknowledges the message only once they are stored
+(it keeps trying, the message unacknowledged, while the store is unavailable). Each job's attempts and next retry are stored
+(`EVENT_REFUND_RETRY_DELAYS_MS`, 1 + 6 attempts within about 4 h); the sweep `startEventRefundRecoveryCron` (every
+`EVENT_REFUND_RECOVERY_INTERVAL_MS`, 60 s; stopped by the shutdown coordinator) retries due jobs and takes over a claim older
+than 5 min. New keyed Refunds start `glStatus: "pending"`; a transient ledger error leaves them pending, a 4xx refusal is
+`gl_failed`. Attempts used up, a ledger refusal, or a Refund from before the key without a ledger outcome: job `status: "review"`
+(alert), never posted automatically. Until the refund key index is confirmed no job is processed (jobs wait; nothing thrown).
 
 # SEPA Direct Debit
 
