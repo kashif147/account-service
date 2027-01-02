@@ -758,3 +758,40 @@ test("real resolver: authoritative tenant catalogue price only (A: 32600 annual 
   const own = await getMembershipPricing({ categoryName: "General (all grades)", subscriptionDetails: {}, startDate: "2026-06-01", tenantId: A, applicationId: "real-1" });
   assert.deepEqual([own.annualFee, own.priceSource], [32600, "catalogue"]);
 });
+
+test("D11 real resolver: a link charges only the product that matches the category exactly; a partial or ambiguous match is PRICE_UNAVAILABLE, never another product's price", { skip }, async () => {
+  const { getMembershipPricing } = await import("../handlers/application.approval.listener.js");
+  const { default: Product } = await import("../models/product.model.js");
+  const { default: Pricing } = await import("../models/pricing.model.js");
+  const C = "cccccccccccccccccccccccc";
+  const start = new Date(Date.UTC(2020, 0, 1));
+  const seed = async (id, name, code, price) => {
+    await Product.collection.insertOne({ _id: `p-d11-${id}`, tenantId: C, name, code, productTypeId: "pt-mem", status: "Active", isActive: true, isDeleted: false });
+    await Pricing.collection.insertOne({ _id: `pr-d11-${id}`, tenantId: C, productId: `p-d11-${id}`, currency: "EUR", price, effectiveFrom: start, effectiveTo: null, status: "Active", isActive: true, isDeleted: false });
+  };
+  const link = (applicationId, membershipCategory, paymentType = "Credit Card") =>
+    pricing.computeApplicationAmount({ tenantId: C, applicationId, membershipCategory, paymentType });
+  const unavailable = (match) => (e) => e.name === "PriceError" && e.reason === "PRICE_UNAVAILABLE" && e.message.includes(`product match: ${match}`);
+
+  // only "Retired Associate" exists: the loose resolver would price "Associate" with it
+  await seed("ret", "Retired Associate", "D11RET", 12345);
+  const loose = await getMembershipPricing({ categoryName: "Associate", subscriptionDetails: {}, startDate: "2026-06-01", tenantId: C, applicationId: "d11-1" });
+  assert.deepEqual([loose.annualFee, loose.priceSource], [12345, "catalogue"], "precondition: the loose match prices Associate with Retired Associate");
+  await assert.rejects(link("d11-1", "Associate"), unavailable("not_exact"));
+
+  // the exact product: charged at its own price, annual and first instalment
+  await seed("assoc", "Associate", "D11ASSOC", 30000);
+  const annual = await link("d11-2", "Associate");
+  assert.deepEqual([annual.amount, annual.paymentOption, annual.pricingBasis.annualFee], [30000, "FULL", 30000]);
+  const quarter = await link("d11-3", "associate ", "Direct Debit");
+  assert.deepEqual([quarter.amount, quarter.paymentOption], [7500, "FIRST_INSTALMENT"]);
+  // by code, case-insensitive
+  const byCode = await link("d11-4", "d11ret");
+  assert.equal(byCode.amount, 12345);
+
+  // a second product with the same name: ambiguous, no price
+  await seed("assoc2", "ASSOCIATE", "D11ASSOC2", 99999);
+  await assert.rejects(link("d11-5", "Associate"), unavailable("ambiguous"));
+  // no product at all
+  await assert.rejects(link("d11-6", "Unknown D11 Grade"), (e) => e.name === "PriceError" && e.reason === "PRICE_UNAVAILABLE");
+});

@@ -68,18 +68,24 @@ export async function computeApplicationAmount(
   const today = now.toISOString().split("T")[0];
   let annualFee = null;
   let priceSource = null;
+  let productMatch = null;
   try {
-    ({ annualFee, priceSource } = await getMembershipPricing({
+    ({ annualFee, priceSource, productMatch } = await getMembershipPricing({
       categoryName,
       subscriptionDetails: {},
       startDate: today,
       tenantId,
       applicationId,
       referenceIsoDate: today,
+      // D11 (P1, owner 2027-01-02): a link charges the price of THIS category only. The product must match
+      // the category exactly and be the only one that does (the D7 rule): a partial match ("Associate" in
+      // "Retired Associate") or two exact matches are no price, so the link fails PRICE_UNAVAILABLE.
+      requireExactProduct: true,
     }));
   } catch {
     annualFee = null;
     priceSource = null;
+    productMatch = null;
   }
   // Payment links charge only an authoritative price from THIS tenant's catalogue. The shared
   // resolver falls back to a hardcoded default when no product/pricing matches (legacy approval
@@ -88,7 +94,12 @@ export async function computeApplicationAmount(
     throw new PriceError("PAYMENT_NOT_REQUIRED", "No fee for this membership category");
   }
   if (priceSource !== "catalogue") {
-    throw new PriceError("PRICE_UNAVAILABLE", "No catalogue price for this membership category in this tenant");
+    throw new PriceError(
+      "PRICE_UNAVAILABLE",
+      productMatch && productMatch !== "exact"
+        ? `No catalogue price for this membership category in this tenant (product match: ${productMatch})`
+        : "No catalogue price for this membership category in this tenant",
+    );
   }
   // A catalogue row priced at zero is also "not required"; a non-card method is not.
   if (annualFee === 0) throw new PriceError("PAYMENT_NOT_REQUIRED", "No fee for this membership category");
